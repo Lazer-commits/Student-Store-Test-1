@@ -1,0 +1,1197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arizona High School Store Optimizer</title>
+<meta name="claude:search" content="A dashboard for a high school student store that restocks from Costco. See the most profitable whole-case shopping list for a set budget, browse and edit a Costco catalog with margins, and test any snack or drink by name, barcode or label against Arizona's banned additives and USDA Smart Snacks limits. Flat white panels with thin borders on warm gray, charcoal actions, green for pass and crimson for fail. Also: snack compliance checker, restock calculator, shopping list optimizer.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+<style>
+:root{color-scheme:light;--bg:#F7F7F5;--card:#fff;--mute:#F2F2EF;--line:#E5E5E0;--line2:#D4D4CE;--edge:#8F8F87;--ink:#111111;--soft:#666660;
+/* Flat surfaces, 1px borders, no shadows. Charcoal for actions. Green only for pass and profit, crimson only for fail, amber for "close to the limit" and "needs your input". */
+  --brand:#111111;--brandhi:#2A2A2A;--tint:#F2F2EF;--good:#15803D;--goodbg:#F1F7F3;--bad:#B91C1C;--badbg:#FBF2F2;--warn:#B45309;--warnbg:#FBF3E4;--warnline:#B45309;--warnedge:#EAD7B5;--near:#B45309}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 "IBM Plex Sans",system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-x:clip;-webkit-font-smoothing:antialiased}
+*{min-width:0}
+.font-mono{font-variant-numeric:tabular-nums;letter-spacing:0}
+.label{font-size:11px;line-height:16px;font-weight:500;text-transform:uppercase;letter-spacing:.05em;color:var(--soft)}
+select{appearance:none;background:var(--card) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23666660' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E") no-repeat right 12px center/14px!important;padding-right:34px!important;text-overflow:ellipsis}
+:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+html:has(dialog[open]){overflow:hidden}
+dialog::backdrop{background:rgb(17 17 17/.35)}
+dialog[open]{animation:slide .2s ease-out}
+dialog#bm[open]{animation:none}
+@keyframes slide{from{transform:translateX(32px);opacity:0}}
+/* Compliance scan: a short charcoal segment sweeps along the card's top edge. */
+.scanline{left:0;animation:sweep 1.1s cubic-bezier(.45,0,.55,1) infinite}
+@keyframes sweep{from{left:-25%}to{left:100%}}
+/* Print Run Sheet: only the sheet prints. */
+#run-sheet{display:none}
+@media print{body>*:not(#run-sheet){display:none!important}#run-sheet{display:block!important}body{background:#fff}@page{margin:14mm}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script>
+tailwind.config={theme:{extend:{
+  colors:Object.fromEntries(['bg','card','mute','line','line2','edge','ink','soft','brand','brandhi','tint','good','goodbg','bad','badbg','warn','warnbg','warnline','warnedge','near'].map(c=>[c,`var(--${c})`])),
+  fontFamily:{sans:['"IBM Plex Sans"','system-ui','sans-serif'],mono:['"IBM Plex Mono"','ui-monospace','Menlo','monospace']}}}}
+</script>
+</head>
+<body>
+<div id="root">
+  <header class="bg-card border-b border-line h-14 px-6 flex items-center"><h1 class="text-[15px] font-semibold">Store Optimizer</h1><p class="ml-6 text-soft">Loading…</p></header>
+</div>
+
+<!-- 1. THE RULES AND THE MATH. No screen code in here. -->
+<script>
+const StoreLogic=(()=>{
+  // Blank or unfinished boxes become null, so "not filled in" is never mistaken for 0.
+  const num=v=>{if(v===''||v==null)return null;const n=Number(v);return Number.isFinite(n)&&n>=0?n:null};
+  const trim=n=>String(Math.round(n*10)/10);
+
+  /* ---- Arizona Healthy Schools Act, A.R.S. 15-242.01: the 11 banned additives ---- */
+  const CHEMICALS=[
+    ['Potassium bromate',/\bpotassium\s+bromate\b|\bE\s?924a?\b/i],
+    ['Propylparaben',/\bpropyl[\s-]*(?:paraben|p(?:ara)?[\s-]*hydroxybenzoate)\b|\bE\s?216\b/i],
+    ['Titanium dioxide',/\btitanium\s+(?:di|\(?iv\)?\s*)oxide\b|\bE\s?171\b/i],
+    ['Brominated vegetable oil',/\bbrominated\s+(?:vegetable|soybean|soy)\s+oil\b|\bBVO\b|\bE\s?443\b/i]
+  ];
+  const DYES={'yellow 5':'Yellow 5','yellow 6':'Yellow 6','blue 1':'Blue 1','blue 2':'Blue 2','green 3':'Green 3','red 3':'Red 3','red 40':'Red 40'};
+  const DYE_NAMES=[
+    ['Yellow 5',/\btartrazine\b|\bE\s?102\b/i],['Yellow 6',/\bsunset\s+yellow\b|\bE\s?110\b/i],
+    ['Blue 1',/\bbrilliant\s+blue\b|\bE\s?133\b/i],['Blue 2',/\bindigo(?:tine|\s+carmine)\b|\bE\s?132\b/i],
+    ['Green 3',/\bfast\s+green\b|\bE\s?143\b/i],['Red 3',/\berythrosine\b|\bE\s?127\b/i],['Red 40',/\ballura\s+red\b|\bE\s?129\b/i]
+  ];
+  const ADDITIVES=[...CHEMICALS.map(c=>c[0]),...Object.values(DYES)];
+  // "Red 40", "Red Dye 40", "FD&C Red No. 40", "Red #40", "Red 40 Lake", and lists such as "Yellow 5, 6 and Red 40".
+  const LAKE='(?:\\s*(?:aluminum\\s+)?lake\\b)?',N='\\d+(?!\\d|\\.\\d|\\s*%)';
+  const DYE_RE=new RegExp(`\\b(red|yellow|blue|green)(?![a-z])[\\s.#:()-]*(?:(?:dye|lake|colou?r|nos?|numbers?|num)(?![a-z])[\\s.#:()-]*)*(${N}${LAKE}(?:\\s*(?:,|&|/|\\+|\\band\\b)\\s*(?:and\\s+|&\\s*)?(?:nos?\\.?\\s*|#\\s*)?${N}${LAKE})*)`,'gi');
+
+  function findAdditives(text){
+    const t=String(text||'').normalize('NFKC').replace(/[\u2010-\u2015]/g,'-').replace(/\s+/g,' ');
+    const hits=new Map(),add=(n,f)=>{if(!hits.has(n))hits.set(n,f.trim())};
+    for(const [n,re] of [...CHEMICALS,...DYE_NAMES]){const m=t.match(re);if(m)add(n,m[0])}
+    for(const m of t.matchAll(DYE_RE))for(const d of m[2].match(/\d+/g)){const n=DYES[m[1].toLowerCase()+' '+Number(d)];if(n)add(n,m[0])}
+    return ADDITIVES.filter(n=>hits.has(n)).map(name=>({name,found:hits.get(name)}));
+  }
+
+  /* ---- USDA first-ingredient rule for snacks, 7 CFR 210.11(c)(2) ---- */
+  // Words that rule a first ingredient out even when it names a food: "corn syrup", "apple juice", "milk chocolate", "enriched wheat flour".
+  const NOT_FOOD=/\b(?:sugars?|syrups?|oils?|shortening|starch(?:es)?|maltodextrin|dextrose|juices?|concentrate|isolate|flavou?r(?:ing|ed|s)?|extracts?|chocolate|cocoa|cream|enriched|(?:un)?bleached|degerm(?:ed|inated)|bran|germ|fiber|lecithin|gelatin|salt|water|colou?r(?:ing)?)\b|(?<!\b(?:peanut|almond|cashew|nut|seed|sunflower|soy) )\bbutter\b/i;
+  const FOOD_GROUPS=[
+    ['whole grain',/\bwhole[\s-]+(?:\w+[\s-]+){0,2}(?:grains?|wheat|corn|cornmeal|oats?|rye|barley|rice|spelt)\b|\bwhole[\s-]?(?:grain|wheat)\b|\b(?:rolled\s+)?oats?\b|\boatmeal\b|\bpopcorn\b|\b(?:brown|wild)\s+rice\b|\b(?:quinoa|buckwheat|bulgur|millet|amaranth|sorghum|teff|cracked\s+wheat|wheat\s+berries|graham\s+flour)\b/i],
+    ['fruit',/\b(?:fruits?|apples?(?:auce)?|bananas?|grapes?|raisins?|oranges?|mandarins?|tangerines?|peach(?:es)?|pears?|plums?|prunes?|cherr(?:y|ies)|(?:straw|blue|rasp|black|cran)?berr(?:y|ies)|mango(?:s|es)?|pineapples?|dates?|figs?|apricots?|kiwis?|melons?|watermelons?|papayas?|pomegranates?|currants?)\b/i],
+    ['vegetable',/\b(?:vegetables?|potato(?:es)?|carrots?|tomato(?:es)?|broccoli|spinach|kale|celery|cucumbers?|peppers?|beets?|squash|pumpkin|seaweed|cauliflower|cabbage|onions?|sweet\s+corn|green\s+beans?|cassava|avocados?)\b/i],
+    ['dairy',/\b(?:milk|buttermilk|yogurts?|yoghurts?|cheeses?|kefir)\b/i],
+    ['protein food',/\b(?:meat|beef|pork|ham|chicken|turkey|fish|tuna|salmon|shrimp|seafood|eggs?|beans?|soybeans?|edamame|tofu|chickpeas?|garbanzos?|lentils?|peas?|hummus|nuts?|peanuts?|almonds?|cashews?|walnuts?|pecans?|pistachios?|hazelnuts?|macadamias?|seeds?)\b/i]
+  ];
+  // Returns the text before the first comma, and the food group it belongs to (null if none).
+  function firstIngredient(text){
+    const first=String(text||'').normalize('NFKC').replace(/\s+/g,' ').replace(/^\s*(?:ingredients|contains|made of)\s*:\s*/i,'').split(/[,;]/)[0].trim().replace(/\.$/,'');
+    const [head,...inner]=first.split(/[(\[{]/);
+    const group=s=>NOT_FOOD.test(s)?false:(FOOD_GROUPS.find(g=>g[1].test(s))||[null])[0];
+    // A mix such as "Granola (whole rolled oats" is judged by what's inside it.
+    let g=group(head);if(g===null&&inner.length)g=group(inner.join(' '));
+    const shown=inner.length&&!first.includes(')')&&!first.includes(']')?first+(first.includes('[')?']':')'):first;
+    return {text:shown,group:g||null};
+  }
+
+  /* ---- USDA Smart Snacks, high school limits ---- */
+  function checkItem(it){
+    const additives=findAdditives(it.ingredients),checks=[],reasons=[];
+    const add=(label,ok,value,limit,why)=>{checks.push({label,ok,value,limit});if(!ok)reasons.push(why)};
+    const noList=!String(it.ingredients||'').trim();
+    if(noList)reasons.push('No ingredient list yet, so the banned additives can’t be ruled out.');
+    for(const a of additives)reasons.push(`Contains ${a.name}, which Arizona bans in schools.`);
+
+    const cal=num(it.calories),oz=num(it.oz);
+    if(it.category==='Snack'){
+      const g=num(it.grams),fat=num(it.fat),sat=num(it.satFat),trans=num(it.transFat),na=num(it.sodium),sug=num(it.sugar);
+      const missing=(label,limit)=>add(label,false,'Not filled in',limit,`${label}: the label number is missing.`);
+      const simple=(label,v,max,unit)=>v==null?missing(label,`${max}${unit} or less`)
+        :add(label,v<=max,`${v}${unit}`,max?`${max}${unit} or less`:`0${unit}`,`${label}: ${v}${unit} is over the ${max}${unit} limit.`);
+      // Cross-multiplied so an item sitting exactly on a limit is judged correctly.
+      const share=(label,part,factor,whole,max,under,what)=>{
+        const limit=under?`Under ${max}%`:`${max}% or less`;
+        if(part==null||whole==null||(whole===0&&part>0))return missing(label,limit);
+        const a=part*factor*100,b=max*whole,ok=part===0||(under?a<b-1e-9:a<=b+1e-9),pct=whole?a/whole:0;
+        const shown=ok||Math.round(pct*10)/10>max?trim(pct):under&&pct===max?trim(pct):pct.toFixed(2);
+        add(label,ok,`${shown}%`,limit,`${label}: ${shown}% ${what}. The limit is ${under?'under ':''}${max}%.`)};
+      simple('Calories',cal,200,'');simple('Sodium',na,200,' mg');
+      share('Calories from fat',fat,9,cal,35,false,'of the calories come from fat');
+      share('Calories from saturated fat',sat,9,cal,10,true,'of the calories come from saturated fat');
+      simple('Trans fat',trans,0,' g');
+      share('Sugar by weight',sug,1,g,35,false,'of the weight is sugar');
+      if(noList)checks.push({label:'First ingredient',ok:false,value:'Not filled in',limit:'A real food group'});
+      else{const f=firstIngredient(it.ingredients);
+        add('First ingredient',!!f.group,f.group?`${f.text} (${f.group})`:f.text,'Whole grain, fruit, vegetable, dairy or protein food',`First ingredient must be a whole grain, fruit, vegetable, dairy, or protein food. This one is “${f.text}”.`)}
+    }else if(it.category==='Drink'){
+      if(it.drinkType==='water')add('Plain water',true,oz?`${oz} oz`:'Any size','Any size');
+      else if(oz==null||oz===0)add('Drink size',false,'Not filled in','Needed',`Drink size: enter the ounces in one can or bottle.`);
+      else if(it.drinkType==='milkjuice')add('Milk or 100% juice size',oz<=12,`${oz} oz`,'12 oz or less',`Drink size: ${oz} oz is over the 12 oz limit for milk and juice.`);
+      else if(oz>20)add('Drink size',false,`${oz} oz`,'20 oz or less',`Drink size: ${oz} oz is over the 20 oz limit.`);
+      else if(cal==null)add('Calories',false,'Not filled in','Needed','Calories: the label number is missing.');
+      else{
+        add('Drink size',true,`${oz} oz`,'20 oz or less');
+        const per20=cal*20/oz,per12=cal*12/oz;
+        if(oz<=12)add('Calories per 12 oz',cal*12<=60*oz+1e-9,trim(per12),'60 or less',`Calories: ${trim(per12)} per 12 oz is over the limit of 60.`);
+        else add('Calories per 20 oz',cal*20<=10*oz+1e-9,trim(per20),'10 or less',`Calories: ${trim(per20)} per 20 oz is over the limit of 10 for drinks bigger than 12 oz.`);
+      }
+    }
+    return {pass:reasons.length===0,reasons,additives,checks,noList};
+  }
+
+  /* ---- Money. Whole-number math only: cents for prices, 1/100,000 of a cent for profit. ---- */
+  const cents=v=>{const n=num(v);return n==null?null:Math.round(n*100)};
+  const RATE=100000,rateOf=pct=>Math.round((num(pct)||0)*1000);
+  function money(it,taxPct){
+    const price=cents(it.casePrice),units=num(it.units),sell=cents(it.sellPrice),extra=Math.round((num(it.extra)||0)*10000)*1000;
+    if(!price||!units||sell==null)return null;
+    const box=price*(RATE+rateOf(taxPct)),profitCase=units*(sell*RATE-extra)-box;
+    const $=u=>u/RATE/100;
+    return {price,profitCaseU:profitCase,breakEven:$(box/units+extra),profitUnit:$(profitCase/units),profitCase:$(profitCase)};
+  }
+
+  /* ---- Exact best plan (bounded knapsack, solved for every cent of the budget) ---- */
+  const MAX_BUDGET=10000;
+  function bestPlan(items,budget,taxPct){
+    const budgetC=Math.min(cents(budget)||0,MAX_BUDGET*100),rate=rateOf(taxPct);
+    const W=Math.floor(budgetC*RATE/(RATE+rate)); // most we can spend before tax
+    const left=[],pool=[];
+    for(const it of items){
+      const out=why=>left.push({id:it.id,name:it.name,why});
+      const law=checkItem(it),m=money(it,taxPct),cap=Math.floor(num(it.maxCases)||0);
+      if(!law.pass)out('Fails the rules check');
+      else if(!m)out('Missing a price or the units per case');
+      else if(cap<1)out('Max cases is 0');
+      else if(m.profitCaseU<=0)out('Doesn’t make a profit at this price');
+      else if(m.price>W)out('One case costs more than the budget');
+      else pool.push({it,m,cap:Math.min(cap,Math.floor(W/m.price))});
+    }
+    const best=new Float64Array(W+1),pick=pool.map(()=>new Uint32Array(W+1));
+    pool.forEach(({m,cap},i)=>{
+      const c=m.price,p=m.profitCaseU,took=pick[i];
+      for(let w=W;w>=c;w--){
+        let b=best[w],k=0;
+        for(let q=1;q<=cap&&q*c<=w;q++){const v=best[w-q*c]+q*p;if(v>b){b=v;k=q}}
+        if(k){best[w]=b;took[w]=k}
+      }
+    });
+    let w=0;while(best[w]<best[W])w++; // same profit for less money wins
+    const rows=[];
+    for(let i=pool.length-1;i>=0;i--){
+      const q=pick[i][w],{it,m}=pool[i];
+      if(q){rows.push({id:it.id,name:it.name,boxes:q,units:q*num(it.units),price:m.price/100,cost:q*m.price/100,costC:q*m.price,profit:q*m.profitCaseU/RATE/100,atCap:q===Math.floor(num(it.maxCases))});w-=q*m.price}
+      else left.push({id:it.id,name:it.name,why:'Passes, but other items earn more for the money'});
+    }
+    rows.sort((a,b)=>b.profit-a.profit);
+    const subC=rows.reduce((s,r)=>s+r.costC,0),totalC=Math.round(subC*(RATE+rate)/RATE);
+    return {rows,left,subtotal:subC/100,tax:(totalC-subC)/100,total:totalC/100,remaining:(budgetC-totalC)/100,profit:best[W]/RATE/100,boxes:rows.reduce((s,r)=>s+r.boxes,0)};
+  }
+  return {num,ADDITIVES,findAdditives,firstIngredient,checkItem,money,bestPlan,MAX_BUDGET};
+})();
+</script>
+
+<!-- 1b. OPEN FOOD FACTS LOOKUP. Turns a search result into a filled-in form. Free, no key, about 10 searches a minute. -->
+<script>
+const Lookup=(()=>{
+  const FIELDS='code,product_name,product_name_en,brands,serving_size,serving_quantity,serving_quantity_unit,product_quantity,product_quantity_unit,quantity,nutriments,ingredients_text,ingredients_text_en,lang,categories_tags';
+  const ROOT='https://world.openfoodfacts.org';
+  const barcode=q=>{const d=q.replace(/[\s-]/g,'');return /^\d{8,14}$/.test(d)?d:null};
+  const url=q=>{const code=barcode(q);return code?`${ROOT}/api/v2/product/${code}.json?fields=${FIELDS}`
+    :`${ROOT}/cgi/search.pl?search_terms=${encodeURIComponent(q)}&search_simple=1&action=process&json=1&page_size=8&fields=${FIELDS}`};
+  const LABELS={grams:'serving weight',oz:'drink size',calories:'calories',fat:'total fat',satFat:'saturated fat',transFat:'trans fat',sodium:'sodium',sugar:'sugar',ingredients:'ingredient list'};
+  // Which boxes the rules check really needs for this kind of item.
+  const needed=d=>d.category==='Sugar-Free Gum'?['ingredients']:d.category==='Drink'?(d.drinkType==='water'?['ingredients']:['calories','oz','ingredients'])
+    :['grams','calories','fat','satFat','transFat','sodium','sugar','ingredients'];
+  const missing=d=>needed(d).filter(k=>!String(d[k]??'').trim());
+  const n=v=>{if(v===''||v==null)return null;const x=Number(v);return Number.isFinite(x)&&x>=0?x:null};
+  const str=(v,places)=>v==null?'':String(Math.round(v*10**places)/10**places);
+  const ozOf=ml=>ml==null?null:ml%30===0&&ml<=600?ml/30:ml/29.5735; // US labels round 1 oz to 30 ml
+  const KEYS={calories:['energy-kcal',1,0],fat:['fat',1,2],satFat:['saturated-fat',1,2],transFat:['trans-fat',1,2],sodium:['sodium',1000,0],sugar:['sugars',1,2]};
+  const fill=(per100,amount)=>{const o={};for(const k in KEYS){const v=per100[k];o[k]=v==null||!amount?'':str(v*amount/100,KEYS[k][2])}return o};
+
+  function toItem(p){
+    const x=p.nutriments||{},tags=p.categories_tags||[],has=s=>tags.includes('en:'+s);
+    const size=String(p.serving_size||''),title=(p.product_name_en||p.product_name||'').trim(),brand=String(p.brands||'').split(',')[0].trim();
+    const name=[brand&&!title.toLowerCase().includes(brand.toLowerCase())?brand:'',title].filter(Boolean).join(' ')||'Unnamed product';
+    const english=p.ingredients_text_en||(!p.lang||p.lang==='en'?p.ingredients_text:'')||'';
+    const ingredients=english.replace(/<[^>]*>/g,'').replace(/_/g,'').replace(/\s+/g,' ').trim();
+    const sv=n(p.serving_quantity)||null,pq=n(p.product_quantity)||null;
+    const liquid=/^(ml|l|cl)$/i.test(p.serving_quantity_unit||'')||/\d\s*(?:ml|cl|fl\.?\s*oz|oza)\b/i.test(size)||(!sv&&/^ml$/i.test(p.product_quantity_unit||''));
+    const drink=liquid&&!has('yogurts')&&!has('frozen-desserts')||has('beverages')&&!/\d\s*g\b/i.test(size);
+    const gum=(has('chewing-gum')||/\bgum\b/i.test(title))&&(has('sugar-free-chewing-gum')||/sugar[\s-]?free/i.test(title+' '+tags.join(' ')));
+    const plain=drink&&has('waters')&&ingredients&&!/flavou?r|essence|juice|sweet|sucralose|stevia|sugar|caffeine|acid\b/i.test(ingredients);
+    const single=!sv&&pq&&pq<=(drink?750:100)?pq:null,amount=sv||single; // a small package with no serving size is one serving
+    const per100={};
+    for(const k in KEYS){const [f,mult]=KEYS[k];let s=n(x[f+'_serving']),h=n(x[f+'_100g']);
+      if(k==='calories'){s??=n(x.energy_serving)==null?null:x.energy_serving/4.184;h??=n(x.energy_100g)==null?null:x.energy_100g/4.184}
+      if(k==='sodium'){s??=n(x.salt_serving)==null?null:x.salt_serving/2.5;h??=n(x.salt_100g)==null?null:x.salt_100g/2.5}
+      per100[k]=sv&&s!=null?s*mult*100/sv:h!=null?h*mult:null}
+    if(per100.fat===0){per100.satFat??=0;per100.transFat??=0} // no fat means no saturated or trans fat
+    const flOz=drink&&sv&&size.match(/([\d.]+)\s*(?:fl\.?\s*)?oz/i);
+    const factor=sv&&pq?pq/sv:1;
+    return {...BLANK,id:null,name,category:gum?'Sugar-Free Gum':drink?'Drink':'Snack',drinkType:plain?'water':'other',...fill(per100,amount),
+      grams:drink||!amount?'':str(amount,1),oz:drink&&amount?str(flOz?Number(flOz[1]):ozOf(amount),1):'',ingredients,extra:'0.05',maxCases:'1',status:'candidate',
+      lookup:{code:p.code||'',brand,title,size,per100,amount,basis:sv?`one serving${size?`: ${size}`:''}`:single?`the whole package (${p.quantity||pq})`:'',whole:factor>1.05&&factor<=4?{amount:pq,text:p.quantity||`${pq} ${drink?'ml':'g'}`}:null,foreign:!ingredients&&!!p.ingredients_text}};
+  }
+  // Re-work every number for a different amount (g or ml), from the per-100 values.
+  const rescale=(d,amount,boxes={})=>({...d,...fill(d.lookup.per100,amount),...boxes,lookup:{...d.lookup,amount}});
+
+  // Open Food Facts often answers "busy" for a moment, so try up to three times before giving up.
+  const pauses=[2500,5000];
+  const rest=(ms,signal)=>new Promise((ok,no)=>{const t=setTimeout(ok,ms);signal?.addEventListener('abort',()=>{clearTimeout(t);no(new DOMException('','AbortError'))},{once:true})});
+  async function search(q,signal,onRetry=()=>{}){
+    const code=barcode(q);
+    for(let turn=0;;turn++){
+      let res=null,data=null;
+      try{res=await fetch(url(q),{signal});if(res.ok)data=await res.json()}catch(e){if(e.name==='AbortError')throw e}
+      if(code&&res?.status===404)return [];
+      if(res?.status===429)throw Error('Too many searches in a row. Wait a minute, then try again.');
+      if(data)return (code?(data.status&&data.product?[data.product]:[]):data.products||[]).map(toItem);
+      if(turn>=pauses.length)throw Error(navigator.onLine===false?'You’re offline. Connect to the internet, or type the label in below.'
+        :`Open Food Facts isn’t answering right now. Try again in a minute${code?'':', search by barcode (often faster)'}, or type the label in below.`);
+      onRetry();await rest(pauses[turn],signal);
+    }
+  }
+  return {search,toItem,missing,rescale,barcode,url,pauses,LABELS,ozOf};
+})();
+</script>
+
+<!-- 1c. COSTCO LINK READER. Turns a pasted Costco link into a product name, search words and a pack count. Nothing is fetched from Costco. -->
+<script>
+const CostcoLink=(()=>{
+  const SITE=/^(?:[\w-]+\.)*costco(?:businessdelivery)?\.com$/i;
+  // Decodes %26, %2C and so on. A stray "%" or an old-style byte never throws; links that were encoded twice also work.
+  const decode=s=>{for(let i=0;i<2;i++)s=s.replace(/(?:%[0-9a-f]{2})+/gi,m=>{try{return decodeURIComponent(m)}catch{return m.replace(/%(..)/g,(_,h)=>String.fromCharCode(parseInt(h,16)))}});return s};
+  const COUNT=[/(\d{1,4})\s*(?:total\s+)?(?:count|cnt|ct)s?\b/gi,/\b(?:case|pack|box)\s+of\s+(\d{1,4})\b/gi,/(\d{1,4})\s*(?:packs?|pks?|pkgs?|packages?)\b/gi,
+    /(\d{1,4})\s*(?:total\s+)?(?:pieces?|pcs?)\b/gi,/(\d{1,4})\s*(?:cans|bottles|bags|pouches|boxes|cartons|cups|tubes)\b/gi,/(\d{1,4})\s*x\s*(?=[\d.]+\s*(?:fl|oz|g|ml)\b)/gi];
+  const SIZE=/(?:\d+(?:\.\d+)?\s*(?:-|to)\s*)?(\d*\.?\d+)\s*(fl\.?\s*oz|fluid\s+ounces?|oz|ounces?|ml|milliliters?|l|liters?|g|grams?|kg|lbs?|pounds?)\b\.?/gi;
+  const NOISE=/\b(?:(?:variety|value|club|multi|mega|snack|family|twin|party|combo|mixed)\s*packs?|\d+\s*(?:sticks?|slices?|cents?|flavou?rs?)(?:\s+gum)?|individually\s+wrapped|pre\s?priced|total\s+pieces|variety|assorted|assortment|bulk|cases?|box(?:es)?|cartons?|packs?|pks?|count|ct|fl\.?\s*oz|oz)\b/gi;
+  const SMALL=/^(?:and|or|of|with|in|the|a|n|for)$/i;
+
+  // Costco links drop capitals and apostrophes. Put back the ones already known from the catalog ("popcorners" -> "PopCorners").
+  function recase(name,known){
+    if(/[A-Z]/.test(name))return name;
+    const words=new Map();for(const n of known)for(const w of String(n).replace(/’/g,"'").split(/[\s,]+/))if(/[a-z'][A-Z]|'/.test(w))words.set(w.toLowerCase().replace(/'/g,''),w);
+    return name.split(' ').map((w,i)=>words.get(w.toLowerCase().replace(/'/g,''))||(i&&SMALL.test(w)?w:w.replace(/^[a-z]|(?<=&)[a-z]/g,c=>c.toUpperCase()))).join(' ');
+  }
+  // Pulls the pack count, size and clean name out of a product title.
+  function read(title){
+    const t=title.replace(/&amp;/gi,'&').replace(/[™®©]/g,'').replace(/[’‘`´]/g,"'").replace(/[“”"]/g,'').replace(/[_,;:|()\/]+/g,' ').replace(/(?<=\S)-(?=\S)|(?:^|\s)-+|-+(?:\s|$)/g,' ').replace(/\s+/g,' ').trim();
+    const packs=COUNT.map(r=>[...t.matchAll(r)].map(m=>Number(m[1])).filter(n=>n>0).pop()).filter(Boolean);
+    const m=[...t.matchAll(SIZE)][0],unit=m&&m[2].toLowerCase(),drink=!!m&&/^(?:fl|ml|mil|l$|lit)/.test(unit);
+    let name=t;for(const r of COUNT)name=name.replace(r,' ');
+    name=name.replace(SIZE,' ').replace(NOISE,' ').replace(/(?:^|\s)[.'&+]+(?=\s[.'&+]|\s*$)/g,' ').replace(/^\s*[&+.]+\s/,'').replace(/\s+/g,' ').trim().replace(/\s(?:of|with|in|and|&)$/i,'');
+    return {name,units:packs[0]||null,unsure:packs.some(n=>n>1&&n!==packs[0]),variety:/\bvariety\b|\bassort|\bmixed pack/i.test(t),drink,gum:/\bgum\b/i.test(t)&&/sugar\s?free/i.test(t),size:m&&/^(?:fl|flu|oz|oun)/.test(unit)?m[1]:null};
+  }
+  const words=s=>s.replace(/(?<![\p{L}])&|&(?![\p{L}])/gu,' ').replace(/[^\p{L}\p{N}&'.%\s]/gu,' ').replace(/\s+/g,' ').trim();
+
+  // kind: 'link' (a product), 'nameless' (a product link with no name in it), 'page' (Costco, but not a product), 'other' (another website) or 'name' (typed text).
+  function parse(text,known=[]){
+    const t=String(text||'').trim(),at=t.search(/https?:\/\/|\bwww\.|(?:[\w-]+\.)*\bcostco(?:businessdelivery)?\.com\b/i);
+    if(at<0){const r=read(t);return {kind:'name',...r,query:words(r.name)||t}}
+    const rest=t.slice(at),url=(rest.match(/^.*?\.product\.\d+\.html/i)||rest.match(/^\S+/))[0].replace(/^https?:\/\//i,''),host=url.split(/[\/?#:]/)[0],path=url.slice(host.length).split(/[?#]/)[0];
+    if(!SITE.test(host))return {kind:'other'};
+    let m,slug=null,id=null,short=false;
+    if(m=path.match(/([^\/]*)\.product\.(\d+)/i))[,slug,id]=m;
+    else if(m=path.match(/\/p\/[^\/]+\/([^\/]+)\/(\d+)\/?$/i)){[,slug,id]=m;short=true}
+    else if(m=path.match(/\/p\/(?:[^\/]+\/)?(\d+)\/?$/i))[slug,id]=['',m[1]];
+    else if(m=path.match(/\/products\/(\d+)-([^\/]+)/i)){[,id,slug]=m;short=true}
+    else return {kind:'page'};
+    const r=read(decode(slug.replace(/\+/g,' '))),query=words(r.name);
+    return query?{kind:'link',id,...r,name:recase(r.name,known),query:words(recase(r.name,known)),short}:{kind:'nameless',id,...r};
+  }
+  // Newer links drop the decimal point too: "08-oz" is 0.8 oz and "169-fl-oz" is 16.9. Pick the reading that fits one can or one snack bag.
+  function ounces(p,drink){
+    if(!p.size)return null;let n=Number(p.size);
+    if(p.short&&!p.size.includes('.')&&p.size.length>1){
+      if(p.size[0]==='0')n=Number('0.'+p.size.slice(1));
+      else if(p.units>1)while(n>(drink?34:4))n/=10}
+    return n>0?Math.round(n*100)/100:null;
+  }
+  // One shorter search: the first four words, or three when there are only four.
+  const shorter=q=>{const w=q.split(' ');return w.length>4?w.slice(0,4).join(' '):w.length===4?w.slice(0,3).join(' '):null};
+  return {parse,ounces,shorter};
+})();
+</script>
+
+<!-- 1d. COSTCO BOOKMARKLET. "grab" runs on a Costco page, when the bookmark is clicked. Everything else runs here. -->
+<script>
+const Bookmarklet=(()=>{
+  const LIVE='https://lazer-commits.github.io/Student-Store-2.0/';
+  // This function is turned into the bookmark's code, so it can't use anything outside itself, and it needs its semicolons.
+  function grab(){
+    var d=document,L=location,base='@BASE@',found=[];
+    var tidy=function(s){return String(s==null?'':s).replace(/\s+/g,' ').trim();};
+    if(!/(^|\.)costco(businessdelivery)?\.com$/i.test(L.hostname)){alert('Open a Costco.com product page first, then click this bookmark.');return;}
+    var walk=function(o,n){
+      if(!o||typeof o!='object'||n>6)return;
+      if(!Array.isArray(o)&&[].concat(o['@type']).some(function(t){return /(^|\/)Product(Group)?$/.test(t);}))found.push(o);
+      Object.keys(o).forEach(function(k){walk(o[k],n+1);});
+    };
+    d.querySelectorAll('script[type="application/ld+json"]').forEach(function(s){try{walk(JSON.parse(s.textContent.replace(/[\u0000-\u001f]+/g,' ')),0);}catch(e){}});
+    var h=d.querySelector('h1[automation-id="productName"]')||d.querySelector('h1'),title=tidy(h&&h.innerText);
+    var p=found.filter(function(x){return title&&tidy(x.name)==title;})[0]||found[0]||{};
+    if(!found.length&&!d.querySelector('[automation-id="productName"]')&&!/\.product\.|\/p\/|\/products?\//i.test(L.pathname)){alert('This doesn\u2019t look like a single product. Open a product\u2019s own page, then click this bookmark.');return;}
+    var name=tidy(p.name)||title||tidy(d.title);
+    var money=function(s){var m=String(s==null?'':s).replace(/,/g,'').match(/\d+(\.\d{1,2})?/);return m&&+m[0]>0?(+m[0]).toFixed(2):'';};
+    var o=[].concat(p.offers||[])[0]||{},price=money(o.price)||money([].concat(o.priceSpecification||[]).map(function(x){return x.price;})[0]);
+    if(!price)d.querySelectorAll('[automation-id="productPriceOutput"],[data-testid="price"]').forEach(function(e){price=price||money(e.innerText);});
+    for(var e=h,i=0;!price&&e&&e!=d.body&&i<6;e=e.parentElement,i++){
+      var t=e.innerText.replace(/(was|save|savings|list price|off)\s*:?\s*\$[\d,.]+/gi,''),m=t.match(/\$\s?([\d,]+\.\d\d)(?!\d|\s*(off|\/|per\b))/i);
+      if(m)price=money(m[1]);
+    }
+    var c=name.match(/(\d+)[\s-]*(count|ct)\b/i)||name.match(/(\d+)[\s-]*(packs?|pk)\b/i),pack=c?c[1]:'';
+    var lines=d.body.innerText.split(/\n+/).map(tidy).filter(Boolean),got=[];
+    for(var j=0;j<lines.length;j++){
+      var g=lines[j].match(/\bingredients?\s*:\s*(.*)$/i)||lines[j].match(/^ingredients?()$/i);
+      if(!g)continue;
+      var x=g[1]||lines[++j]||'';
+      while(lines[j+1]&&!/\bingredients?\b|nutrition|warning|directions|storage|allerg|^contains|^may contain/i.test(lines[j+1])&&(/,$/.test(x)||(lines[j+1].match(/,/g)||[]).length>1))x+=(/,$/.test(x)?' ':'; ')+lines[++j];
+      if(x&&got.indexOf(x)<0)got.push(x);
+    }
+    var ing=got.join('; ');
+    if(ing.length>600)ing=ing.slice(0,600).replace(/[,;][^,;]*$/,'')+'\u2026';
+    var q={from:'bookmarklet',name:name.slice(0,200),price:price,pack:pack,sku:tidy(p.sku).slice(0,20),ingredients:ing,url:(L.origin+L.pathname).slice(0,400)};
+    var u=base+'?'+Object.keys(q).filter(function(k){return q[k];}).map(function(k){return k+'='+encodeURIComponent(q[k]);}).join('&');
+    if(!window.open(u,'_blank'))L.href=u;
+  }
+  // A Costco page can't open a file on your computer, so a copy opened by double-click sends to the published site instead.
+  const local=!/^https?:$/.test(location.protocol),base=local?LIVE:location.origin+location.pathname;
+  const code='javascript:'+encodeURI(`(${grab.toString().replace('function grab','function').replace(/^\s*\/\/.*$/gm,'').replace(/\n\s*/g,'').replace('@BASE@',base.replace(/['\\]/g,encodeURIComponent))})()`).replace(/#/g,'%23').replace(/%7B/g,'{').replace(/%7D/g,'}');
+
+  // Reads what the bookmark sent, then clears it from the address bar so a refresh doesn't import it again. Anyone can write such a link, so every value is checked.
+  function take(known){
+    const q=new URLSearchParams(location.search);if(q.get('from')!=='bookmarklet')return null;
+    try{history.replaceState(null,'',location.pathname+'#rules')}catch{}
+    const text=(k,max)=>(new DOMParser().parseFromString((q.get(k)||'').slice(0,max*2),'text/html').body.textContent||'').replace(/\s+/g,' ').trim().slice(0,max);
+    const link=CostcoLink.parse(q.get('url')||'',known),fromCostco=['link','nameless'].includes(link.kind),title=text('name',200).replace(/\s*[|–-]\s*Costco(?:\.com|\s+Wholesale|\s+Business.*)?\s*$/i,'')||link.name||'';
+    if(!title)return {failed:true};
+    const price=(q.get('price')||'').replace(/[$,\s]/g,''),pack=q.get('pack')||'',sku=q.get('sku')||'';
+    let ingredients=text('ingredients',650).replace(/^ingredients?\s*:\s*/i,'');
+    if(/^(?:please\s+)?(?:see|refer|check|view|vary|varies|n\/a|not available)\b/i.test(ingredients))ingredients=''; // "See package" isn't a list
+    const src={...CostcoLink.parse(title.replace(/https?:\/\/|www\./gi,'')),kind:'link',short:false};
+    if(!src.name)return {failed:true};
+    src.units=src.units||(/^[1-9]\d{0,3}$/.test(pack)?Number(pack):null)||link.units||null;
+    return {title,sku:/^[\w-]{1,20}$/.test(sku)?sku:'',src:{...src,price:/^\d{1,6}(\.\d{1,2})?$/.test(price)&&Number(price)>0?price:'',ingredients},text:fromCostco?q.get('url'):title};
+  }
+  return {code,base,local,take};
+})();
+</script>
+
+<!-- 1e. DEMAND CAP SCALE, STORAGE LIMITS AND THE BUDGET CURVE. Built on top of the rules, money and bestPlan code above, which stays as it was. -->
+<script>
+const Planner=(()=>{
+  const {num,money,checkItem,bestPlan,MAX_BUDGET}=StoreLogic,RATE=100000,SCALES=['1','2','4','none'];
+  const scaleOf=s=>SCALES.includes(s.capScale)?s.capScale:'1',limitOf=v=>{const n=num(v);return n==null?null:Math.floor(n)};
+  const rateOf=tax=>Math.round((num(tax)||0)*1000),spendable=(budget,tax)=>Math.floor(Math.round((num(budget)||0)*100)*RATE/(RATE+rateOf(tax))); // cents before tax
+  // A cap of 0 still means "don't buy this", even with No Caps.
+  const capOf=(it,scale)=>{const c=Math.floor(num(it.maxCases)||0);return c<1?0:scale==='none'?Infinity:c*Number(scale)};
+  const isDrink=it=>it.category==='Drink';
+  function eligible(items,s){
+    const scale=scaleOf(s),out=[];
+    for(const it of items){const cap=capOf(it,scale);if(!cap||!checkItem(it).pass)continue;const m=money(it,s.tax);if(m&&m.profitCaseU>0)out.push({it,c:m.price,p:m.profitCaseU,cap,drink:isDrink(it)})}
+    return out;
+  }
+
+  // Best profit for every spend from 0 to W, exact to the cent. L is the most cases this group may hold (null = no limit).
+  function solve(pool,L,W){
+    const n=W+1,took=[];
+    if(L==null){
+      const best=new Float64Array(n);
+      for(const {c,p,cap} of pool){
+        const t=new Uint32Array(n);took.push(t);if(c>W)continue;
+        if(cap>=Math.floor(W/c)){for(let w=c;w<=W;w++){const v=best[w-c]+p;if(v>best[w]){best[w]=v;t[w]=t[w-c]+1}}continue}
+        const old=best.slice(),at=new Int32Array(Math.floor(W/c)+2),val=new Float64Array(at.length); // sliding-window best over the last "cap" cases
+        for(let r=0;r<c;r++){let head=0,tail=0;
+          for(let k=0,w=r;w<=W;k++,w+=c){const v=old[w]-k*p;while(tail>head&&val[tail-1]<=v)tail--;at[tail]=k;val[tail++]=v;while(at[head]<k-cap)head++;
+            const b=val[head]+k*p;if(b>best[w]){best[w]=b;t[w]=k-at[head]}}}
+      }
+      return {best,trace:w=>{const q=[];for(let i=pool.length-1;i>=0;i--){q[i]=took[i][w];w-=q[i]*pool[i].c}return q}};
+    }
+    const f=new Float64Array((L+1)*n);
+    for(const {c,p,cap} of pool){
+      const t=new (L>255?Uint16Array:Uint8Array)((L+1)*n);took.push(t);
+      if(cap>=L)for(let d=1;d<=L;d++){const a=d*n,b=a-n;for(let w=c;w<=W;w++){const v=f[b+w-c]+p;if(v>f[a+w]){f[a+w]=v;t[a+w]=t[b+w-c]+1}}}
+      else for(let d=L;d>0;d--)for(let q=1;q<=cap&&q<=d&&q*c<=W;q++){const a=d*n,b=(d-q)*n-q*c,g=q*p;for(let w=q*c;w<=W;w++){const v=f[b+w]+g;if(v>f[a+w]){f[a+w]=v;t[a+w]=q}}}
+    }
+    return {best:f.subarray(L*n),trace:w=>{const q=[];let d=L;for(let i=pool.length-1;i>=0;i--){q[i]=took[i][d*n+w];w-=q[i]*pool[i].c;d-=q[i]}return q}};
+  }
+
+  // One run that answers for any budget up to "top".
+  const MOST=5e6; // table size where prices start being rounded up to a few cents, to stay fast
+  function run(items,s,top){
+    const pool=eligible(items,s),Wc=spendable(top,s.tax),lim=[limitOf(s.maxDrinks),limitOf(s.maxSnacks)],parts=[];let unit=1;
+    const groups=[pool.filter(x=>x.drink),pool.filter(x=>!x.drink)].map((g,i)=>{const cheapest=Math.min(...g.map(x=>x.c)),most=g.reduce((a,x)=>a+Math.min(x.cap,Math.floor(Wc/x.c)),0);return {g,L:lim[i]==null||lim[i]>=Math.min(most,Math.floor(Wc/cheapest))?null:lim[i]}});
+    for(const {L} of groups)if(L!=null)unit=Math.max(unit,Math.ceil((L+1)*(Wc+1)/MOST));
+    const W=Math.floor(Wc/unit),scaled=g=>unit===1?g:g.map(x=>({...x,c:Math.ceil(x.c/unit)}));
+    if(groups.every(x=>x.L==null))parts.push({g:pool,...solve(pool,null,Wc)});else for(const {g,L} of groups){const z=scaled(g);parts.push({g,z,...solve(z,L,W)})}
+    const index=b=>Math.min(W,Math.floor(spendable(b,s.tax)/unit)),[A,B]=parts;
+    const value=w=>{if(!B)return A.best[w];let v=0;for(let a=0;a<=w;a++){const x=A.best[a]+B.best[w-a];if(x>v)v=x}return v};
+    // The cheapest way to earn that much.
+    const counts=w=>{const v=value(w);if(!B){while(w>0&&A.best[w-1]===v)w--;return [[A,A.trace(w)]]}
+      let b=w,pick=null;for(let a=0;a<=w;a++){b=Math.min(b,w-a);if(A.best[a]+B.best[b]<v)continue;while(b>0&&A.best[a]+B.best[b-1]>=v)b--;if(!pick||a+b<pick[0]+pick[1])pick=[a,b]}
+      return [[A,A.trace(pick[0])],[B,B.trace(pick[1])]]};
+    return {unit,profitAt:b=>value(index(b))/RATE/100,countsAt:b=>new Map(counts(index(b)).flatMap(([part,q])=>part.g.map((x,i)=>[x.it.id,q[i]])))};
+  }
+
+  const full=(rows,items,s)=>{const n=[0,0],kind=new Map(items.map(i=>[i.id,isDrink(i)?0:1]));for(const r of rows)n[kind.get(r.id)]+=r.boxes;return [limitOf(s.maxDrinks),limitOf(s.maxSnacks)].map((L,i)=>({n:n[i],L,full:L!=null&&n[i]>=L,over:L!=null&&n[i]>L}))};
+  // The plan for these settings, in the same shape bestPlan returns.
+  function plan(items,s){
+    const scale=scaleOf(s),limits=limitOf(s.maxDrinks)!=null||limitOf(s.maxSnacks)!=null,budget=Math.min(num(s.budget)||0,MAX_BUDGET);
+    const caps=scale==='none'?items.map(i=>({...i,maxCases:capOf(i,scale)?'999999':i.maxCases})):scale==='1'?items:items.map(i=>({...i,maxCases:String(capOf(i,scale))}));
+    if(scale!=='none'){const free=bestPlan(caps,s.budget,s.tax);if(!limits||!full(free.rows,items,s).some(x=>x.over))return free}
+    let q=run(items,{...s,maxDrinks:'',maxSnacks:''},budget).countsAt(budget),unit=1;
+    const shape=()=>{const base=bestPlan(caps.map(i=>({...i,maxCases:'1'})),'0.01',s.tax),W=spendable(budget,s.tax),rows=[],left=[];let sub=0,gain=0;
+      const why=new Map(base.left.map(l=>[l.id,l.why]));
+      for(const it of items){const k=q.get(it.id)||0,m=money(it,s.tax);if(!k)continue;const cost=k*m.price;sub+=cost;gain+=k*m.profitCaseU;rows.push({id:it.id,name:it.name,boxes:k,units:k*num(it.units),price:m.price/100,cost:cost/100,profit:k*m.profitCaseU/RATE/100,atCap:k===capOf(it,scale)})}
+      rows.sort((a,b)=>b.profit-a.profit);const room=full(rows,items,s);
+      for(const it of items){if(q.get(it.id))continue;const m=money(it,s.tax),w=why.get(it.id),ok=checkItem(it).pass&&m&&capOf(it,scale)&&m.profitCaseU>0;
+        left.push({id:it.id,name:it.name,why:!ok?w:m.price>W?'One case costs more than the budget':room[isDrink(it)?0:1].full?`Passes, but the ${isDrink(it)?'fridge':'shelf'} limit is full`:'Passes, but other items earn more for the money'})}
+      const total=Math.round(sub*(RATE+rateOf(s.tax))/RATE),bc=Math.round(budget*100);
+      return {rows,left,subtotal:sub/100,tax:(total-sub)/100,total:total/100,remaining:(bc-total)/100,profit:gain/RATE/100,boxes:rows.reduce((a,r)=>a+r.boxes,0),unit}};
+    let out=shape();
+    if(limits&&full(out.rows,items,s).some(x=>x.over)){const r=run(items,s,budget);q=r.countsAt(budget);unit=r.unit;out=shape()}
+    return out;
+  }
+
+  // Why did it stop spending? Null when no eligible item is affordable with what's left.
+  function why(items,s,p){
+    const pool=eligible(items,s),bought=new Map(p.rows.map(r=>[r.id,r.boxes])),spare=spendable(Math.min(num(s.budget)||0,MAX_BUDGET),s.tax)-Math.round(p.subtotal*100);
+    const can=pool.filter(x=>x.c<=spare);if(!can.length)return null;
+    const [fridge,shelf]=full(p.rows,items,s),capped=can.filter(x=>(bought.get(x.it.id)||0)>=x.cap).sort((a,b)=>b.p*(bought.get(b.it.id)||0)-a.p*(bought.get(a.it.id)||0));
+    const r={spare:p.remaining,fridge:fridge.full&&can.some(x=>x.drink)?fridge.L:null,shelf:shelf.full&&can.some(x=>!x.drink)?shelf.L:null,capped:capped.map(x=>({id:x.it.id,cases:x.cap}))};
+    return r.fridge!=null||r.shelf!=null||r.capped.length?r:null;
+  }
+  // The smallest changes that put the leftover money to work. Each one is planned for real, so the promised numbers are exact.
+  function fixes(items,s,p,b){
+    const out=[],open={maxDrinks:'',maxSnacks:''},store=b.fridge!=null||b.shelf!=null,higher=SCALES.slice(SCALES.indexOf(scaleOf(s))+1);
+    const attempt=(kind,patch)=>{const next={...s,...patch},q=plan(items,next);return {kind,patch,plan:q,better:q.profit>p.profit+.005,done:!why(items,next,q)}};
+    const climb=(kind,extra)=>{let top=null;for(const capScale of higher){if(capScale==='none')break;const a=attempt(kind,{...extra,capScale});if(a.better&&(!top||a.plan.profit>top.plan.profit+.005))top=a;if(a.done)break}return top};
+    const add=a=>{if(a&&a.better)out.push(a)},solved=()=>out.some(a=>a.done),limits=s.maxDrinks||s.maxSnacks;
+    if(b.capped.length)add(climb('scale',{}));
+    if(store)add(attempt('storage',open));
+    if(limits&&!solved())add(climb('both',open));
+    // No Caps ignores how fast things sell, so it's only offered when nothing else uses the money.
+    if(!solved()&&higher.length){const a=attempt('scale',{capScale:'none'});add(a.done||!limits?a:attempt('both',{...open,capScale:'none'}))}
+    out.sort((x,y)=>y.done-x.done);
+    return out;
+  }
+  return {SCALES,scaleOf,plan,run,why,fixes,eligible,spendable,full};
+})();
+</script>
+
+<!-- 2. THE DEMO DATA. In Store selling prices and max cases come from the store's POS; Costco Candidate ones are guesses to edit. Case prices are estimates; label numbers come from public listings. -->
+<script>
+const mk=(id,name,category,drinkType,[grams,calories,fat,satFat,transFat,sodium,sugar,oz],ingredients,[casePrice,units,extra,sellPrice,maxCases]=['','','0','',''],status='store')=>
+  ({id,name,category,drinkType,grams,calories,fat,satFat,transFat,sodium,sugar,oz,ingredients,casePrice,units,extra,sellPrice,maxCases,status});
+const DEMO_ITEMS=[
+  mk('monster12','Monster Zero Ultra 12 oz, 24-pack','Drink','other',['','10','0','0','0','280','0','12'],'Carbonated water, citric acid, erythritol, taurine, sodium citrate, natural and artificial flavors, panax ginseng flavor, L-carnitine L-tartrate, caffeine, sucralose, sorbic acid, benzoic acid, niacinamide, D-calcium pantothenate, acesulfame potassium, inositol, pyridoxine hydrochloride, cyanocobalamin',['37.99','24','0.05','4.00','4']),
+  mk('redbullsf','Red Bull Sugar Free 8.4 oz, 24-pack','Drink','other',['','10','0','0','0','105','0','8.4'],'Carbonated water, citric acid, taurine, natural and artificial flavors, sodium bicarbonate, magnesium carbonate, colors, caffeine, aspartame, acesulfame K, xanthan gum, niacinamide, pyridoxine HCl, calcium pantothenate, vitamin B12',['41.99','24','0.05','3.25','4']),
+  mk('alani','Alani Nu variety 12 oz, 18-pack','Drink','other',['','15','0','0','0','190','0','12'],'Carbonated water, citric acid, erythritol, taurine, sodium citrate, natural flavors, L-theanine, caffeine, sucralose, sodium benzoate, potassium sorbate, acesulfame potassium, vegetable juice for color, panax ginseng root extract, niacinamide, biotin, cyanocobalamin',['22.99','18','0.05','3.25','4']),
+  mk('celsius','Celsius Vibe variety 12 oz, 18-pack','Drink','other',['','10','0','0','0','5','0','12'],'Carbonated filtered water, citric acid, taurine, guarana seed extract, green tea extract, caffeine, calcium carbonate, sucralose, ascorbic acid, glucuronolactone, ginger root extract, calcium pantothenate, niacinamide, natural flavor, pyridoxine hydrochloride, riboflavin, chromium chelate, biotin, cyanocobalamin, beta-carotene (color)',['23.99','18','0.05','3.25','3']),
+  mk('ghost','Ghost Energy variety 16 oz, 15-pack','Drink','other',['','5','0','0','0','30','0','16'],'Carbonated water, citric acid, natural and artificial flavor, L-carnitine L-tartrate, taurine, caffeine, sucralose, alpha-glyceryl phosphoryl choline, sodium benzoate, potassium sorbate, ascorbic acid, acesulfame potassium, coffee fruit extract, niacinamide, astragalus membranaceus root extract, panax notoginseng root extract, pyridoxal-5-phosphate, methylcobalamin',['24.99','15','0.05','3.50','2']),
+  mk('sparklingice','Sparkling Ice variety 17 oz, 24-pack','Drink','other',['','5','0','0','0','0','0','17'],'Carbonated water, natural flavors, blackberry juice concentrate, malic acid, fruit and vegetable juice (for color), potassium benzoate, sucralose, green tea extract, biotin, niacinamide, D-calcium pantothenate, vitamin B12, vitamin D3, pyridoxine HCl',['17.99','24','0.05','2.00','2']),
+  mk('water','Kirkland water 16.9 oz, 40-pack','Drink','water',['','0','0','0','0','0','0','16.9'],'Purified water, potassium bicarbonate, sodium bicarbonate, calcium citrate, magnesium oxide',['4.49','40','0.05','1.00','2']),
+  mk('tridentorig','Trident Original sugar-free gum, 14-pack','Sugar-Free Gum','other',['1.8','5','0','0','0','0','0',''],'Sorbitol, gum base, xylitol, glycerin, natural and artificial flavoring, mannitol; less than 2% of: acesulfame potassium, aspartame, BHT (to maintain freshness), soy lecithin and sucralose',['13.99','14','0.05','2.00','3']),
+  mk('popcorners','PopCorners variety 1 oz, 30-pack','Snack','other',['28','120','2.5','0','0','150','3',''],'Yellow corn, sunflower oil, cane sugar, sea salt',['14.99','30','0.05','2.00','2']),
+  mk('sunchips','SunChips whole grain variety 1 oz, 30-pack','Snack','other',['28','140','6','0.5','0','200','2',''],'Whole corn, sunflower and/or canola oil, whole wheat, brown rice flour, whole oat flour, sugar, maltodextrin (made from corn), salt, cheddar cheese (milk, cheese cultures, salt, enzymes), natural flavors, whey, onion powder, romano cheese, buttermilk, yeast extract, citric acid, paprika extracts, lactic acid, garlic powder, skim milk',['18.49','30','0.05','1.00','2']),
+  mk('granola','Kirkland Soft & Chewy granola bars, 64-pack','Snack','other',['24','100','3','1','0','35','7',''],'Granola (whole rolled oats, sugar, rice flour, canola oil, molasses), corn syrup, semisweet chocolate chips (sugar, chocolate liquor, cocoa butter, soy lecithin), crisp rice, glycerin, honey, salt, natural flavor',['12.99','64','0.05','1.00','1']),
+  mk('applesauce','Kirkland organic applesauce 3.17 oz, 24-pack','Snack','other',['90','50','0','0','0','0','11',''],'Organic apples, water, ascorbic acid (vitamin C)',['9.99','24','0.05','1.00','2']),
+  mk('clif','Clif Bar variety 2.4 oz, 24-pack','Snack','other',['68','250','6','2','0','130','17',''],'Organic rolled oats, organic brown rice syrup, soy rice crisps (soy protein isolate, rice flour, barley malt extract), organic roasted soybeans, organic tapioca syrup, organic cane syrup, unsweetened chocolate, chicory fiber, organic soy flour, sunflower and/or soybean oil, natural flavors, salt, organic cinnamon, mixed tocopherols',['22.99','24','0.05','1.00','1']),
+  mk('skinnypop','SkinnyPop popcorn 0.65 oz, 36-pack','Snack','other',['18','100','6','0.5','0','45','0',''],'Popcorn, sunflower oil, salt',['15.99','36','0.05','2.00','1']),
+  mk('flaminhot','Frito-Lay Flamin’ Hot Mix 1 oz, 40-pack','Snack','other',['28','160','11','1.5','0','250','0',''],'Enriched corn meal (corn meal, ferrous sulfate, niacin, thiamin mononitrate, riboflavin, folic acid), vegetable oil (corn, canola, and/or sunflower oil), Flamin’ Hot seasoning (maltodextrin, salt, sugar, monosodium glutamate, yeast extract, citric acid, artificial color [Red 40 Lake, Yellow 6 Lake, Yellow 6, Yellow 5], sunflower oil, cheddar cheese, onion powder, whey, garlic powder, natural flavor, buttermilk), salt',['21.99','40','0.05','1.50','1'])
+];
+// Costco Candidates. Label numbers come from public listings. Case prices are estimates; selling prices and the 1-case limit are starting guesses to edit.
+const CANDIDATES=[
+  mk('c-figbar','Nature’s Bakery Fig Bars 2 oz twin pack, 40-pack','Snack','other',['57','200','5','0','0','75','19',''],'Whole wheat flour, cane sugar, fig paste, brown rice syrup, raspberry jam (naturally milled sugar, cane sugar, glycerin, rice starch, raspberries, apple powder, natural flavor, pectin, citric acid, locust bean gum), canola oil, whole grain oats, glycerin, fruit juice (for color), sea salt, natural flavor, citric acid, baking soda',['17.99','40','0.05','1.50','1'],'candidate'),
+  mk('c-madegood','MadeGood Granola Minis 0.85 oz, 24-pack','Snack','other',['24','110','4.5','1','0','5','6',''],'Pure gluten free oats, chocolate chips (cane sugar, unsweetened chocolate, cocoa butter), cane sugar, sunflower oil, invert cane syrup, agave syrup, brown rice crisps, dried apple pieces, inulin, tapioca starch, natural flavor, vegetable extracts (spinach, broccoli, carrots, tomatoes, beets, shiitake mushrooms), brown rice syrup, salt',['14.92','24','0.05','1.25','1'],'candidate'),
+  mk('c-goldfish','Goldfish Cheddar 1 oz, 45-pack','Snack','other',['28','130','4.5','1','0','240','0',''],'Enriched wheat flour (flour, niacin, reduced iron, thiamine mononitrate, riboflavin, folic acid), cheddar cheese (cultured milk, salt, enzymes, annatto), canola and/or sunflower oils, contains 2 percent or less of: salt, yeast, sugar, autolyzed yeast, baking soda, monocalcium phosphate, paprika, spices, celery, onion powder',['12.87','45','0.05','1.00','1'],'candidate'),
+  mk('c-nutrigrain','Nutri-Grain Bars variety 1.3 oz, 64-pack','Snack','other',['37','130','3.5','0.5','0','130','11',''],'Whole grain oats, enriched flour (wheat flour, niacin, reduced iron, thiamin mononitrate, riboflavin, folic acid), soybean oil, whole wheat flour, dextrose, fructose, vegetable glycerin, invert sugar, whey, soluble corn fiber, cellulose, salt, natural flavor, potassium bicarbonate, vitamin blend, wheat bran, mono- and diglycerides, soy lecithin, wheat gluten, carrageenan, iron, guar gum; filling: invert sugar, corn syrup, vegetable glycerin, sugar, strawberry puree concentrate, modified food starch, sodium citrate, vegetable juice (color), sodium alginate, natural flavor, citric acid, methylcellulose',['16.00','64','0.05','1.00','1'],'candidate'),
+  mk('c-premier','Premier Protein Shake 11 oz, 18-pack','Drink','other',['','160','3','1','0','230','1','11'],'Water, milk protein concentrate, calcium caseinate, cocoa powder (processed with alkali), high oleic sunflower oil or soybean oil, natural and artificial flavors, inulin, cellulose gel and cellulose gum, salt, sucralose, acesulfame potassium, carrageenan, tripotassium phosphate, dipotassium phosphate, sodium hexametaphosphate',['29.99','18','0.05','3.50','1'],'candidate'),
+  mk('c-fairlife','Fairlife Nutrition Plan Shake 11.5 oz, 18-pack','Drink','other',['','150','2.5','1.5','0','230','2','11.5'],'Filtered lowfat grade A milk, alkalized cocoa, natural flavors, cellulose gel, cellulose gum, salt, carrageenan, lactase enzyme, monk fruit juice concentrate, acesulfame potassium, sucralose, stevia leaf extract, vitamin A palmitate, vitamin D3',['28.49','18','0.05','3.50','1'],'candidate'),
+  mk('c-oikos','Oikos Triple Zero Yogurt 5.3 oz, 18-pack','Snack','other',['150','80','0','0','0','55','5',''],'Cultured grade A non fat milk, chicory root fiber, water, contains less than 1% of natural flavors, stevia leaf extract, malic acid, sodium citrate, fruit juice and beta carotene (for color), sea salt, vitamin D3',['13.99','18','0.05','2.00','1'],'candidate'),
+  mk('c-motts','Mott’s Fruit Snacks 0.8 oz, 90-pack','Snack','other',['23','80','0','0','0','35','9',''],'Corn syrup, sugar, modified corn starch, pear juice concentrate, apple juice concentrate, sweet potato juice concentrate; contains 2% or less of: citric acid, vitamin C (ascorbic acid), fruit pectin, sodium citrate, malic acid, dextrose, color (vegetable juice, fruit juice, annatto extract, and turmeric extract), sunflower oil, natural flavor, carnauba wax',['12.14','90','0.05','1.00','1'],'candidate'),
+  mk('c-vickies','Miss Vickie’s Kettle Chips 1.375 oz, 30-pack','Snack','other',['38.9','210','12','1.5','0','170','1',''],'Potatoes, vegetable oil (corn, canola, and/or sunflower oil), and sea salt',['18.49','30','0.05','1.50','1'],'candidate'),
+  mk('c-chexmix','Chex Mix Traditional 1.75 oz, 42-pack','Snack','other',['49','210','6','1.5','0','560','4',''],'Degermed yellow corn meal, whole wheat, enriched flour (wheat flour, niacin, iron, riboflavin, thiamin mononitrate, folic acid), vegetable oil (soybean, high oleic canola, palm), rye flour, sugar; contains 2% or less of: yeast, maltodextrin, baking soda, spice, color (caramel color, paprika extract), barley malt syrup, dextrose, distilled monoglycerides, trisodium phosphate, calcium carbonate, dried onion, dried garlic, BHT (to preserve freshness)',['15.04','42','0.05','1.50','1'],'candidate'),
+  // Baked Lay's bags pass by themselves, but 11 of the 30 bags are Baked Cheetos, so the box is judged on the Flamin' Hot ones.
+  mk('c-baked','Baked Lay’s & Baked Cheetos Mix 1 oz, 30-pack','Snack','other',['28','130','5','1','0','140','1',''],'Enriched corn meal (corn meal, ferrous sulfate, niacin, thiamin mononitrate, riboflavin, folic acid), vegetable oil (corn, canola, and/or sunflower oil), salt, sea minerals (calcium carbonate and magnesium carbonate), sugar, monosodium glutamate, yeast extracts, citric acid, artificial color (Red 40 Lake, Yellow 6 Lake, Yellow 6, Yellow 5), hydrolyzed corn protein, onion powder, cheddar cheese (milk, cheese cultures, salt, enzymes), whey, maltodextrin (made from corn), whey protein concentrate, garlic powder, buttermilk, natural flavor, sodium diacetate, lactic acid',['18.99','30','0.05','1.50','1'],'candidate'),
+  mk('c-chomps','Chomps Original Beef Stick 1.15 oz, 12-pack','Snack','other',['32','100','7','3','0','380','0',''],'Grass-fed beef, water, encapsulated lactic acid, sea salt, celery powder, beef collagen casing, black pepper, red pepper, garlic powder, coriander',['18.98','12','0.05','2.50','1'],'candidate'),
+  mk('c-lacroix','LaCroix variety 12 oz, 24-pack','Drink','other',['','0','0','0','0','0','0','12'],'Carbonated water, natural flavors',['9.77','24','0.05','1.50','1'],'candidate'),
+  mk('c-dietcoke','Diet Coke 12 oz, 35-pack','Drink','other',['','0','0','0','0','40','0','12'],'Carbonated water, caramel color, aspartame, phosphoric acid, potassium benzoate (to protect taste), natural flavors, citric acid, caffeine',['19.16','35','0.05','1.50','1'],'candidate'),
+  mk('c-gatorade','Gatorade Zero 20 oz, 24-pack','Drink','other',['','5','0','0','0','270','0','20'],'Water, citric acid, sodium citrate, salt, monopotassium phosphate, modified food starch, natural flavor, sucralose, acesulfame potassium, glycerol ester of rosin, Blue 1',['17.99','24','0.05','2.50','1'],'candidate')
+];
+const EXAMPLES=[
+  mk('x2','Pirate’s Booty 0.5 oz','Snack','other',['14','70','3','0.5','0','90','0.5',''],'Cornmeal, rice flour, vegetable oil (expeller pressed canola oil and/or sunflower oil and/or corn oil), cheddar cheese (cultured milk, salt, enzymes), dried whey, dried buttermilk, salt, citric acid, sea salt, black pepper extract'),
+  mk('x3','Monster Zero Ultra 16 oz','Drink','other',['','10','0','0','0','370','0','16'],DEMO_ITEMS[0].ingredients),
+  mk('x4','Trident Spearmint gum','Sugar-Free Gum','other',['1.8','5','0','0','0','0','0',''],'Sorbitol, gum base, xylitol, glycerin, natural and artificial flavoring; less than 2% of: acesulfame potassium, aspartame, BHT (to maintain freshness), Blue 1 Lake, mannitol, soy lecithin, sucralose and Yellow 5 Lake')
+];
+const BLANK=mk(null,'','Snack','other',['','','','','','','',''],'');
+const NEW_ITEM={...BLANK,extra:'0.05',maxCases:'1',status:'candidate'};
+const DEMO_VERSION=3,OLD_DEMO_IDS=['monster12','alani','popcorners','tridentorig','oikos','water','skittles','doritos'];
+const ALL_DEMO=[...DEMO_ITEMS,...CANDIDATES];
+const demoState=()=>({demo:DEMO_VERSION,items:ALL_DEMO.map(x=>({...x})),budget:'250',tax:'8.55',scope:'store',draft:{...DEMO_ITEMS.find(i=>i.id==='flaminhot')}});
+</script>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/htm@3.1.1/dist/htm.umd.js"></script>
+
+<!-- 3. THE SCREENS. React, written with htm so no build step is needed. -->
+<script>
+{
+const {useState,useMemo,useEffect,useLayoutEffect,useRef,useDeferredValue}=React,html=htm.bind(React.createElement);
+const {checkItem,money,ADDITIVES,num,MAX_BUDGET}=StoreLogic;
+const KEY='school-store-v1';
+const usd=n=>{const s=Math.abs(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});return (n<0&&s!=='0.00'?'−$':'$')+s};
+const pct=n=>(n<0&&Math.abs(n)>=.05?'−':'')+Math.abs(n).toFixed(1)+'%';
+const cases=n=>`${n} ${n===1?'case':'cases'}`;
+const load=()=>{try{const s=JSON.parse(localStorage.getItem(KEY));if(s&&Array.isArray(s.items)){s.items=s.items.map(i=>({...BLANK,...i}));
+  if(s.demo===DEMO_VERSION)return {...demoState(),...s};
+  const d=demoState(),was={...d,...s,demo:DEMO_VERSION};
+  // Version 2 already had the 15 store items: keep every edit and only add the candidates.
+  if(s.demo===2)return {...d,...s,demo:DEMO_VERSION,items:[...s.items,...CANDIDATES.filter(c=>!s.items.some(i=>i.id===c.id)).map(c=>({...c}))],was};
+  // Version 1: swap the old demo rows, keep anything the user added.
+  return {...d,budget:s.budget??d.budget,tax:s.tax??d.tax,items:[...d.items,...s.items.filter(i=>!OLD_DEMO_IDS.includes(i.id))],was}}}catch{}return demoState()};
+
+// True cost of one unit: case price with sales tax, split across the pack, plus the extra cost. Works before a retail price is typed.
+const unitCost=(it,tax)=>money({...it,sellPrice:num(it.sellPrice)==null?'0':it.sellPrice},tax)?.breakEven??null;
+
+/* ---------- Shared pieces ---------- */
+// Sets every price, percentage and amount in a line of text in the number font.
+const mono=x=>String(x).split(/([−+]?\$[\d,]+(?:\.\d+)?|[−+]?\d[\d,]*(?:\.\d+)?(?:%| mg\b| g\b| oz\b)?)/).map((p,i)=>i%2?html`<span key=${i} className="font-mono">${p}</span>`:p);
+const CARD='bg-card border border-line rounded-md';
+const FIELD='w-full min-h-[44px] lg:min-h-[36px] rounded border border-edge bg-card text-ink px-3 text-base lg:text-sm';
+const BTN='min-h-[44px] lg:min-h-[36px] rounded px-3.5 text-[13px] font-medium border border-line2 bg-card text-ink transition-colors hover:bg-mute';
+const MAIN='min-h-[44px] lg:min-h-[36px] rounded px-3.5 text-[13px] font-medium border border-brand bg-brand text-white transition-colors hover:bg-brandhi hover:border-brandhi disabled:opacity-40 disabled:hover:bg-brand disabled:hover:border-brand';
+const H2='text-[15px] font-semibold leading-snug';
+const LABEL='block text-[13px] font-medium mb-1.5';
+const COLHEAD='label';
+const STATUS={store:'In Store',candidate:'Candidate'};
+
+const Icon=({ok,className='w-3.5 h-3.5'})=>html`<svg aria-hidden="true" viewBox="0 0 16 16" className=${'shrink-0 '+className} fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d=${ok?'M3 8.5l3.5 3.5L13 4.5':'M4 4l8 8M12 4l-8 8'}/></svg>`;
+const PILL='align-middle inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[13px] font-medium whitespace-nowrap ';
+const Dot=({tone})=>html`<span aria-hidden="true" className=${'shrink-0 w-1.5 h-1.5 rounded-full '+tone}></span>`;
+const Verdict=({pass})=>html`<span className=${'align-middle inline-flex items-center gap-1.5 text-[13px] font-medium whitespace-nowrap '+(pass?'text-ink':'text-bad')}><${Dot} tone=${pass?'bg-good':'bg-bad'}/>${pass?'Pass':'Fail'}</span>`;
+const StatusPill=({status})=>html`<span className=${'align-middle inline-block rounded border px-1.5 text-[12px] leading-[18px] font-medium whitespace-nowrap '+(status==='candidate'?'border-edge text-ink':'border-line2 text-soft')}>${STATUS[status]||STATUS.store}</span>`;
+
+// Number box. Keeps exactly what was typed, so "1." and an empty box both work.
+const YELLOW=' !bg-warnbg !border-warnline';
+const Num=({id,value,onChange,dec=2,prefix,warn})=>html`<span className="relative block">
+  ${prefix&&html`<span aria-hidden="true" className="absolute left-3 top-1/2 -translate-y-1/2 text-soft font-mono text-base lg:text-sm">${prefix}</span>`}
+  <input id=${id} inputMode=${dec?'decimal':'numeric'} autoComplete="off" value=${value}
+    onChange=${e=>{const v=e.target.value.replace(/[$,\s]/g,'');if((dec?new RegExp(`^\\d{0,6}(\\.\\d{0,${dec}})?$`):/^\d{0,6}$/).test(v))onChange(v)}}
+    className=${`${FIELD} font-mono ${prefix?'pl-7':''}${warn?YELLOW:''}`}/></span>`;
+const Field=({id,label,unit,warn,children})=>html`<div><label htmlFor=${id} className=${LABEL}>${label}${unit&&html` <span className="text-soft font-normal">${unit}</span>`}${warn&&html` <span className="text-warn">Fill in</span>`}</label>${children}</div>`;
+
+// One choice out of a few, shown as a segmented bar or as pills.
+const Segmented=({label,options,value,onChange})=>html`<div role="group" aria-label=${label} className="grid grid-cols-2 gap-0.5 p-0.5 rounded-md bg-mute border border-line">${options.map(([v,text])=>html`<button key=${v} type="button" aria-pressed=${value===v} onClick=${()=>onChange(v)}
+  className=${`min-h-[44px] lg:min-h-[34px] rounded px-2 py-1 text-[13px] leading-tight font-medium ${value===v?'bg-card text-ink ring-1 ring-line2':'text-soft hover:text-ink'}`}>${text}</button>`)}</div>`;
+const Pills=({label,options,value,onChange})=>html`<div role="group" aria-label=${label} className="flex flex-wrap gap-1.5">${options.map(([v,text,n])=>html`<button key=${v} type="button" aria-pressed=${value===v} onClick=${()=>onChange(v)}
+  className=${`min-h-[44px] lg:min-h-[32px] rounded px-3 text-[13px] font-medium border ${value===v?'bg-brand border-brand text-white':'bg-card border-line2 text-ink hover:bg-mute'} transition-colors`}>${mono(text)}${n!=null&&html` <span className=${'font-mono '+(value===v?'':'text-soft')}>${n}</span>`}</button>`)}</div>`;
+const listOf=a=>a.length<2?a.join(''):`${a.slice(0,-1).join(', ')} and ${a[a.length-1]}`;
+
+// "Monster Zero Ultra 12 oz, 24-pack" becomes a title and a pack size. Names that don't match stay whole.
+const split=it=>{const units=num(it.units),name=it.name||'Unnamed item',m=name.match(/^(.+?)(?:\s+([\d.]+ oz(?: twin pack)?))?,\s*(\d+)-pack$/);
+  return m&&Number(m[3])===units?{title:m[1],pack:[m[2],`${units}-pack`].filter(Boolean).join(' · ')}:{title:name,pack:units?`${units}-pack`:'No pack size yet'}};
+const ItemName=({it,children})=>{const {title,pack}=split(it);return html`<span className="block font-medium break-words">${title}</span><span className="block text-[13px] text-soft">${pack}${children}</span>`};
+
+/* The label form, used by the Rules Checker and the edit drawer. */
+function LabelFields({d,set,pre,hideName,warn=[]}){
+  const F=(k,label,unit)=>html`<${Field} key=${k} id=${pre+k} label=${label} unit=${unit} warn=${warn.includes(k)}><${Num} id=${pre+k} value=${d[k]} warn=${warn.includes(k)} onChange=${v=>set(k,v)}/><//>`;
+  return html`<div className="grid gap-4 grid-cols-2">
+    ${!hideName&&html`<div className="col-span-2 sm:col-span-1"><${Field} id=${pre+'name'} label="Item name"><input id=${pre+'name'} className=${FIELD} value=${d.name} onChange=${e=>set('name',e.target.value)} autoComplete="off"/><//></div>`}
+    <div className=${hideName?'col-span-2':'col-span-2 sm:col-span-1'}><${Field} id=${pre+'category'} label="Category">
+      <select id=${pre+'category'} className=${FIELD} value=${d.category} onChange=${e=>set('category',e.target.value)}>${['Snack','Drink','Sugar-Free Gum'].map(c=>html`<option key=${c}>${c}</option>`)}</select><//></div>
+    ${d.category==='Drink'&&html`<div className="col-span-2"><${Field} id=${pre+'drinkType'} label="What kind of drink?">
+      <select id=${pre+'drinkType'} className=${FIELD} value=${d.drinkType} onChange=${e=>set('drinkType',e.target.value)}>
+        <option value="other">Energy drink, soda, tea, sports drink or other</option><option value="water">Plain water (still or sparkling)</option><option value="milkjuice">Milk or 100% juice</option></select><//></div>`}
+    ${F('grams','Serving weight','g')}${F('calories','Calories')}${F('fat','Total fat','g')}${F('satFat','Saturated fat','g')}
+    ${F('transFat','Trans fat','g')}${F('sodium','Sodium','mg')}${F('sugar','Sugar','g')}${F('oz','Drink size','oz')}
+    <div className="col-span-2"><${Field} id=${pre+'ingredients'} label="Ingredient list" warn=${warn.includes('ingredients')}>
+      <textarea id=${pre+'ingredients'} rows="5" className=${FIELD+' py-2 leading-relaxed'+(warn.includes('ingredients')?YELLOW:'')} placeholder="Paste the full ingredient list here" value=${d.ingredients} onChange=${e=>set('ingredients',e.target.value)}></textarea><//></div></div>`;
+}
+
+/* ---------- Where the budget goes ---------- */
+// Seven colors that stay apart from each other (also for color-blind viewers) and from the PASS green and FAIL red. Items eight to fourteen reuse them with stripes, and any beyond that are slate.
+const HUES=['#0284C7','#F59E0B','#6D28D9','#38BDF8','#EE7FAC','#A16207','#D946EF'],EXTRA='#76766E',LIGHT_INK=new Set(['#0284C7','#6D28D9','#A16207',EXTRA]);
+const LOOKS=[...HUES,...HUES.map(c=>c+'/')],solid=c=>c.replace('/',''),paint=c=>({backgroundColor:solid(c),backgroundImage:c.endsWith('/')?'repeating-linear-gradient(45deg,rgb(255 255 255/.6) 0 3px,transparent 3px 7px)':'none'});
+// An item keeps its color while it stays in the cart, even when its rank changes.
+function useColors(rows){
+  const kept=useRef(new Map()),m=new Map();
+  for(const r of rows)if(kept.current.has(r.id))m.set(r.id,kept.current.get(r.id));
+  for(const r of rows)if(!m.has(r.id)){const used=new Set(m.values());m.set(r.id,LOOKS.find(c=>!used.has(c))||EXTRA)}
+  kept.current=m;return Object.fromEntries(m);
+}
+function BudgetBar({plan,budget,used,colors,hot,setHot,title}){
+  const rate=plan.subtotal?plan.total/plan.subtotal:1,over=plan.remaining<-.004,scaleTo=Math.max(budget,plan.total),share=v=>scaleTo?v/scaleTo*100:0,left=Math.max(0,plan.remaining);
+  const parts=[...plan.rows.map(r=>({id:r.id,name:title(r.id),cost:r.cost*rate,color:colors[r.id]})),...(over?[]:[{id:'left',name:'Left over',cost:left,color:'#E5E5E0',rest:true}])].map(p=>({...p,pct:share(p.cost)}));
+  let at=0;for(const p of parts){p.mid=at+p.pct/2;at+=p.pct}
+  const on=parts.find(p=>p.id===hot),tap=id=>setHot(hot===id?null:id);
+  return html`<section id="budget-bar" aria-label="Where the budget goes" className=${CARD+' p-5 grid gap-4'}>
+    <h2 className=${H2}>Where the budget goes</h2>
+    <span role="meter" aria-label="Budget used" aria-valuemin="0" aria-valuemax="100" aria-valuenow=${Math.round(used*10)/10} className="sr-only"></span>
+    <div className="relative" onMouseLeave=${()=>setHot(null)}>
+      <div id="stack" aria-hidden="true" data-over=${over} className=${'flex gap-[2px] h-6 rounded '+(over?'outline outline-2 outline-offset-2 outline-bad':'')}>${parts.filter(p=>p.pct>0).map(p=>html`<div key=${p.id} data-part=${p.id} onMouseEnter=${()=>setHot(p.id)} onClick=${()=>tap(p.id)} style=${{flex:`${p.pct} 0 0`,minWidth:4,...paint(p.color),color:LIGHT_INK.has(p.color)?'#fff':'#111111'}}
+        className=${'rounded flex items-center overflow-hidden cursor-default transition-opacity '+(on&&on.id!==p.id?'opacity-40':'')}>${p.pct>=6&&!p.color.endsWith('/')&&html`<span className=${'font-mono text-xs font-medium pl-2 '+(p.pct<18?'hidden sm:inline':'')}>${Math.round(p.pct)}%</span>`}</div>`)}</div>
+      ${over&&budget>0&&html`<span id="budget-line" aria-hidden="true" className="absolute -top-2 -bottom-2 w-[2px] -ml-px bg-bad pointer-events-none" style=${{left:`${budget/scaleTo*100}%`}}></span>`}
+      ${on&&html`<div id="bar-tip" role="tooltip" style=${{left:`clamp(116px,${on.mid}%,calc(100% - 116px))`}} className="pointer-events-none absolute bottom-full mb-2 -translate-x-1/2 w-max max-w-[232px] z-10 bg-ink text-white text-[13px] rounded px-3 py-2"><span className="block font-medium">${on.name}</span><span className="block font-mono">${usd(on.cost)} · ${on.pct.toFixed(1)}%</span><span className="block text-[#B8B8B0]">${over?'of the total':'of the budget'}</span></div>`}</div>
+    <ul id="legend" className="flex flex-wrap gap-x-2 gap-y-1 -mx-2">${parts.map(p=>html`<li key=${p.id}><button type="button" aria-label=${`${p.name}: ${usd(p.cost)}, ${p.pct.toFixed(1)}% of the budget`} onMouseEnter=${()=>setHot(p.id)} onMouseLeave=${()=>setHot(null)} onFocus=${()=>setHot(p.id)} onBlur=${()=>setHot(null)}
+      className=${'flex items-center gap-2 text-left min-h-[36px] rounded px-2 text-[13px] transition-colors '+(hot===p.id?'bg-mute':'')}><span aria-hidden="true" className=${'shrink-0 w-3 h-3 rounded-[3px] '+(p.rest?'ring-1 ring-inset ring-edge':'')} style=${paint(p.color)}></span>${p.name}</button></li>`)}</ul>
+    ${over&&html`<p id="over-note" className="text-[13px] font-medium text-bad">${mono(`${usd(-plan.remaining)} over the ${usd(budget)} budget.`)} The red line marks where the budget ends.</p>`}
+    <p className="text-[13px] text-soft">Sales tax included. Point at an item to find it in the shopping list.</p></section>`;
+}
+
+/* ---------- Budget Sweet Spot ---------- */
+const SCALE_NAMES={1:'1× (Normal)',2:'2×',4:'4× (Bulk)',none:'No Caps'};
+const SETTINGS=s=>({budget:s.budget,tax:s.tax,capScale:Planner.scaleOf(s),maxDrinks:s.maxDrinks||'',maxSnacks:s.maxSnacks||''});
+// $400 across by default. Bigger budgets stretch it to a round number a little past the budget.
+function chartRange(budget){
+  if(budget<=400)return {top:400,step:100};
+  const want=budget*1.1,step=[100,200,250,500,1000,2000].find(x=>want/x<=6)||2000;return {top:Math.ceil(want/step-1e-9)*step,step};
+}
+const whole=n=>'$'+Math.round(n).toLocaleString('en-US');
+function SweetSpot({items,settings}){
+  const live=useDeferredValue(useMemo(()=>({items,settings}),[items,JSON.stringify(settings)])); // typing stays quick while this catches up
+  const budget=Math.min(num(live.settings.budget)||0,MAX_BUDGET),{top,step}=chartRange(budget),box=useRef(null),[w,setW]=useState(640),[at,setAt]=useState(null);
+  const pts=useMemo(()=>{const r=Planner.run(live.items,live.settings,top),xs=new Set(Array.from({length:81},(_,i)=>top*i/80));if(budget>0)xs.add(budget);return [...xs].sort((a,b)=>a-b).map(x=>({x,y:r.profitAt(x)}))},[live,top]);
+  useLayoutEffect(()=>{const f=()=>box.current&&setW(box.current.clientWidth);f();const o=new ResizeObserver(f);o.observe(box.current);return()=>o.disconnect()},[]);
+  const best=pts[pts.length-1].y,H=230,L=56,R=14,T=12,B=30,mine=pts.find(p=>p.x===budget),sweet=best>0?pts.find(p=>p.y>=best*.95):null,flat=pts.find(p=>p.y>=best-.005),found=sweet&&sweet.x<=top*.85;
+  const yStep=best>0?[1,2,2.5,5,10].map(k=>k*10**Math.floor(Math.log10(best/4))).find(k=>best/k<=5)||best:1,yTop=Math.max(1,Math.ceil(best/yStep-1e-9))*yStep;
+  const X=v=>L+(w-L-R)*v/top,Y=v=>H-B-(H-T-B)*v/yTop,line=pts.map((p,i)=>`${i?'L':'M'}${X(p.x).toFixed(1)} ${Y(p.y).toFixed(1)}`).join(''),on=at==null?null:pts[Math.min(at,pts.length-1)];
+  const move=e=>{const r=box.current.getBoundingClientRect(),v=(e.clientX-r.left-L)/(w-L-R)*top;let k=0;pts.forEach((p,i)=>{if(Math.abs(p.x-v)<Math.abs(pts[k].x-v))k=i});setAt(k)};
+  const keys=e=>{const d={ArrowRight:1,ArrowLeft:-1}[e.key];if(!d)return;e.preventDefault();setAt(k=>Math.max(0,Math.min(pts.length-1,(k??pts.indexOf(mine||pts[0]))+d)))};
+  const ticks=Array.from({length:Math.round(top/step)+1},(_,i)=>i*step),every=w<460&&ticks.length>5?2:1,rows=[...new Set([...ticks.slice(1),...(budget>0?[budget]:[])])].sort((a,b)=>a-b).map(x=>pts.reduce((k,p)=>Math.abs(p.x-x)<Math.abs(k.x-x)?p:k));
+  return html`<section id="sweet" aria-label="Budget Sweet Spot" className=${CARD}><div className="px-5 py-3 border-b border-line"><h2 className=${H2}>Budget Sweet Spot</h2><p className="text-[13px] text-soft">The most profit each budget can make with your current settings</p></div>
+    <div className="p-6 grid gap-4"><p id="sweet-text" className="text-sm">${best<=0?'Nothing can be bought at any budget here yet.':found?html`About <strong className="font-semibold">${mono(whole(sweet.x))}</strong> is the sweet spot: it earns ${mono(whole(sweet.y))}, ${mono('95%')} of the most you could make here.${flat.x<top*.97?html` Past about ${mono(whole(flat.x))}, more money adds nothing, because every item has hit a limit.`:''}`:html`Profit keeps growing all the way to ${mono(whole(top))}, so there’s no single sweet spot.`}</p>
+      <div ref=${box} className="relative" onPointerMove=${move} onPointerDown=${move} onPointerLeave=${()=>setAt(null)}>
+        <svg width=${w} height=${H} role="img" tabIndex="0" aria-label=${`Line chart of best profit for budgets from $0 to ${whole(top)}. Use the left and right arrow keys to read values.`} onKeyDown=${keys} onBlur=${()=>setAt(null)} className="block rounded">
+          ${Array.from({length:Math.round(yTop/yStep)+1},(_,i)=>i*yStep).map(v=>html`<g key=${v}><line x1=${L} x2=${w-R} y1=${Y(v)} y2=${Y(v)} stroke=${v?'var(--line)':'var(--edge)'}/><text x=${L-8} y=${Y(v)+4} textAnchor="end" fill="var(--soft)" fontSize="12" className="font-mono">${whole(v)}</text></g>`)}
+          ${ticks.map((v,i)=>i%every===0&&html`<text key=${v} x=${X(v)} y=${H-8} textAnchor=${i===ticks.length-1?'end':'middle'} fill="var(--soft)" fontSize="12" className="font-mono">${whole(v)}</text>`)}
+          <path d=${`${line}L${X(top)} ${Y(0)}L${X(0)} ${Y(0)}Z`} fill="var(--good)" opacity=".08"/>
+          <path id="curve" d=${line} fill="none" stroke="var(--good)" strokeWidth="2" strokeLinejoin="round"/>
+          ${on&&html`<line x1=${X(on.x)} x2=${X(on.x)} y1=${T} y2=${H-B} stroke="var(--edge)"/>`}
+          ${mine&&html`<g id="mine"><line x1=${X(mine.x)} x2=${X(mine.x)} y1=${Y(mine.y)} y2=${H-B} stroke="var(--ink)" strokeDasharray="3 3"/><circle cx=${X(mine.x)} cy=${Y(mine.y)} r="5" fill="var(--ink)" stroke="#fff" strokeWidth="2"/></g>`}
+          ${found&&html`<circle id="spot" cx=${X(sweet.x)} cy=${Y(sweet.y)} r="6" fill="#fff" stroke="var(--good)" strokeWidth="3"/>`}
+          ${on&&html`<circle cx=${X(on.x)} cy=${Y(on.y)} r="4" fill="var(--good)" stroke="#fff" strokeWidth="2"/>`}</svg>
+        ${on&&html`<div id="sweet-tip" role="status" style=${{left:`clamp(76px,${X(on.x)}px,calc(100% - 76px))`,top:Y(on.y)>90?Y(on.y)-66:Y(on.y)+14}} className="pointer-events-none absolute -translate-x-1/2 w-max z-10 bg-ink text-white text-[13px] rounded px-3 py-2"><span className="block">Budget ${mono(whole(on.x))}</span><span className="block font-medium">Profit ${mono(usd(on.y))}</span></div>`}</div>
+      <div className="flex flex-wrap gap-x-5 gap-y-1 text-[13px] text-soft">${mine&&html`<span className="flex items-center gap-2"><span aria-hidden="true" className="w-2.5 h-2.5 rounded-full bg-ink"></span><span>Your budget: ${mono(`${whole(mine.x)} earns ${usd(mine.y)}`)}</span></span>`}${found&&html`<span className="flex items-center gap-2"><span aria-hidden="true" className="w-3 h-3 rounded-full border-[3px] border-good bg-card"></span>Sweet spot</span>`}</div>
+      <details className="text-[13px] text-soft"><summary className="cursor-pointer py-1">Show as a table</summary><table className="mt-2 w-full max-w-xs text-left"><thead><tr><th scope="col" className="font-medium py-1">Budget</th><th scope="col" className="font-medium text-right">Best profit</th></tr></thead><tbody>${rows.map(p=>html`<tr key=${p.x} className="border-t border-line text-ink"><td className="py-1 font-mono">${whole(p.x)}</td><td className="text-right font-mono">${usd(p.y)}</td></tr>`)}</tbody></table></details></div></section>`;
+}
+
+/* ---------- Why money was left over ---------- */
+function Bottleneck({items,settings,plan,name,apply}){
+  const b=useMemo(()=>Planner.why(items,settings,plan),[plan]),fixes=useMemo(()=>b?Planner.fixes(items,settings,plan,b):[],[b]);
+  if(!b)return null;
+  const to=f=>({2:'2× caps',4:'4× Bulk caps',none:'No Caps'})[f.patch.capScale],text=f=>f.kind==='scale'?`Switch to ${to(f)}`:f.kind==='storage'?'Remove storage limits':`Remove storage limits and switch to ${to(f)}`;
+  const some=b.capped.slice(0,3).map(c=>`${name(c.id)} (${cases(c.cases)})`),more=b.capped.length-some.length;
+  return html`<div id="why" role="status" className="rounded border border-warnedge bg-warnbg p-4 grid gap-2 text-sm">
+    <p className="font-medium text-warn">${mono(usd(b.spare))} is left over because these limits are full:</p>
+    <ul className="grid gap-1 list-disc pl-5">
+      ${b.fridge!=null&&html`<li><span className="font-medium">Max Drink Cases (Fridge):</span> ${mono(cases(b.fridge))}</li>`}
+      ${b.shelf!=null&&html`<li><span className="font-medium">Max Snack Boxes (Shelf):</span> ${mono(b.shelf)} ${b.shelf===1?'box':'boxes'}</li>`}
+      ${b.capped.length>0&&html`<li><span className="font-medium">Demand caps:</span> ${mono(listOf(more>0?[...some,`${more} more`]:some))}</li>`}</ul>
+    ${fixes.length>0&&html`<ul className="grid gap-1">${fixes.map(f=>html`<li key=${f.kind+f.patch.capScale} className="flex flex-wrap items-center gap-x-2"><button type="button" className="min-h-[36px] font-semibold text-ink underline underline-offset-2 text-left" onClick=${()=>apply(f.patch,text(f))}>${text(f)}</button><span className="text-[13px] text-soft">${mono(`spends ${usd(f.plan.total)}, earns ${usd(f.plan.profit)}`)}</span></li>`)}</ul>`}</div>`;
+}
+
+/* ---------- Hand-edited cart ---------- */
+// The optimizer's answer stays as it is. A hand-edited cart is a list of {id, boxes} priced with the same
+// whole-number money math (StoreLogic.money, tax rounded once on the total), so the two compare to the cent.
+const Cart={
+  cap(it,scale){const c=Math.floor(num(it.maxCases)||0);return !c?0:scale==='none'?Infinity:c*Number(scale)},
+  plan(items,s,list){
+    const R=100000,rate=Math.round((num(s.tax)||0)*1000),budgetC=Math.min(Math.round((num(s.budget)||0)*100),MAX_BUDGET*100),lines=[];let pU=0;
+    for(const {id,boxes:q} of list){const it=items.find(i=>i.id===id),m=it&&checkItem(it).pass&&money(it,s.tax);if(!m)continue;const cap=Cart.cap(it,s.capScale);
+      lines.push({id,name:it.name,boxes:q,units:q*num(it.units),price:m.price/100,cost:q*m.price/100,costC:q*m.price,profit:q*m.profitCaseU/R/100,atCap:q>=cap,overCap:q>cap,cap});pU+=q*m.profitCaseU}
+    const rows=lines.filter(r=>r.boxes>0),subC=rows.reduce((t,r)=>t+r.costC,0),totalC=Math.round(subC*(R+rate)/R);
+    return {lines,rows,left:[],subtotal:subC/100,tax:(totalC-subC)/100,total:totalC/100,remaining:(budgetC-totalC)/100,profit:pU/R/100,boxes:rows.reduce((t,r)=>t+r.boxes,0)};
+  },
+  same(a,b){const k=x=>JSON.stringify(x.filter(r=>r.boxes>0).map(r=>[r.id,r.boxes]).sort((p,q)=>p[0]<q[0]?-1:1));return k(a)===k(b)},
+  // Passing, priced items in scope that aren't on the list yet.
+  addable(items,s,list){return items.filter(it=>!list.some(x=>x.id===it.id)&&checkItem(it).pass&&money(it,s.tax)).map(it=>{const m=money(it,s.tax);return {it,caseCost:m.price*(100000+Math.round((num(s.tax)||0)*1000))/100000/100,profit:m.profitCase}})}
+};
+
+// [-] 3 [+]
+const Stepper=({n,name,onChange})=>html`<span role="group" aria-label=${`Cases of ${name}`} className="inline-flex items-stretch border border-line rounded overflow-hidden bg-card font-mono text-[13px] align-middle">
+  <button type="button" data-qty="-" aria-label=${`One less case of ${name}`} disabled=${n<=0} onClick=${()=>onChange(n-1)} className="w-8 h-8 lg:w-7 lg:h-7 grid place-items-center text-soft transition-colors hover:bg-ink hover:text-white disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-soft">−</button>
+  <output aria-live="polite" className="min-w-[3ch] px-1.5 grid place-items-center border-x border-line text-ink font-medium">${n}</output>
+  <button type="button" data-qty="+" aria-label=${`One more case of ${name}`} disabled=${n>=999} onClick=${()=>onChange(n+1)} className="w-8 h-8 lg:w-7 lg:h-7 grid place-items-center text-soft transition-colors hover:bg-ink hover:text-white disabled:opacity-30">+</button></span>`;
+
+// A printable checklist for the store run. Only this shows when printing.
+function RunSheet({plan,settings,scope,custom,diff,title,pack,store}){
+  const budget=Math.min(num(settings.budget)||0,MAX_BUDGET),over=plan.remaining<0,rate=num(settings.tax)||0;
+  const TD='py-1.5 px-2 border-b border-[#CCCCC6] align-top';
+  return html`<div id="run-sheet" className="text-[12px] leading-snug text-black bg-white">
+    <div className="flex items-baseline justify-between border-b-2 border-black pb-1.5 mb-2"><h1 className="text-[18px] font-semibold">Costco Run Sheet</h1><span className="font-mono">${new Date().toLocaleDateString('en-US',{year:'numeric',month:'short',day:'numeric'})}</span></div>
+    <p className="font-mono mb-3">${`Budget ${usd(budget)} · Sales tax ${rate}% · ${scope==='all'?'Store items + Costco Candidates':'Current store items'} · ${SCALE_NAMES[settings.capScale]} demand caps`}${custom?` · Custom cart (${diff>=0?'+':''}${usd(diff)} vs. optimal)`:' · Optimal cart'}</p>
+    <table className="w-full text-left border-collapse"><thead><tr className="font-mono uppercase text-[10px] tracking-wider">${['','Item','Pack','Cases','Case price','Line cost'].map((h,i)=>html`<th key=${i} className=${'py-1 px-2 border-b border-black font-medium '+(i>2?'text-right':'')}>${h}</th>`)}</tr></thead>
+      <tbody>${plan.rows.map(r=>html`<tr key=${r.id}><td className=${TD+' w-6'}><span className="inline-block w-3.5 h-3.5 border border-black"></span></td><td className=${TD}>${title(r.id)}</td><td className=${TD}>${pack(r.id)}</td>
+        <td className=${TD+' text-right font-mono font-semibold'}>${r.boxes}</td><td className=${TD+' text-right font-mono'}>${usd(r.price)}</td><td className=${TD+' text-right font-mono'}>${usd(r.cost)}</td></tr>`)}</tbody></table>
+    <dl className="mt-3 ml-auto w-72 font-mono grid gap-0.5">${[['Subtotal',usd(plan.subtotal)],[`Sales tax (${rate}%)`,usd(plan.tax)],['Total at checkout',usd(plan.total)],[over?'Over budget':'Budget remaining',usd(Math.abs(plan.remaining))],['Projected net profit',usd(plan.profit)]].map(([a,b],i)=>html`<div key=${a} className=${'flex justify-between gap-4 '+(i===2?'font-semibold border-t border-black pt-0.5':'')}><dt>${a}</dt><dd>${b}</dd></div>`)}</dl>
+    <p className="font-mono mt-3">${store.map((x,i)=>`${i?'Shelf':'Fridge'}: ${x.n} ${i?'snack boxes':'drink cases'}${x.L!=null?` of ${x.L}${x.over?' (OVER LIMIT)':''}`:''}`).join(' · ')}</p>
+    <p className="mt-2 text-[11px]">${plan.boxes} cases in all. Costco’s shelf prices can differ from these, so check each one before you buy.</p></div>`;
+}
+
+/* ---------- Tab 1: Restock Builder ---------- */
+function Restock({state,set,tell}){
+  const settings=SETTINGS(state),scale=settings.capScale,stock=useMemo(()=>({store:state.items.filter(i=>i.status!=='candidate'),all:state.items}),[state.items]);
+  const both=useMemo(()=>({store:Planner.plan(stock.store,settings),all:Planner.plan(stock.all,settings)}),[stock,JSON.stringify(settings)]);
+  const scope=state.scope==='all'?'all':'store',optimal=both[scope],more=both.all.profit-both.store.profit,byId=id=>state.items.find(i=>i.id===id)||{},isNew=id=>byId(id).status==='candidate',fresh=both.all.rows.filter(x=>isNew(x.id));
+  // A hand-edited cart lasts until a trip setting changes. Then it is cleared and the optimizer's answer is back.
+  const sig=JSON.stringify([scope,settings.budget,settings.tax,scale,settings.maxDrinks,settings.maxSnacks]),own=state.cart?.sig===sig?state.cart.rows:null;
+  useEffect(()=>{if(state.cart&&state.cart.sig!==sig)set({cart:null})},[sig]);
+  const mine=useMemo(()=>own&&Cart.plan(stock[scope],settings,own),[own,stock,scope,sig]);
+  const plan=mine?{...mine,left:optimal.left.filter(l=>!mine.rows.some(r=>r.id===l.id)),unit:optimal.unit}:optimal,lines=mine?mine.lines:optimal.rows;
+  const custom=!!mine&&!Cart.same(mine.rows,optimal.rows),diff=plan.profit-optimal.profit,store=Planner.full(plan.rows,stock[scope],settings),over=plan.remaining<-.004;
+  const list=lines.map(r=>({id:r.id,boxes:r.boxes})),edit=rows=>set({cart:{sig,rows}}),bump=(id,n)=>edit(list.map(x=>x.id===id?{...x,boxes:Math.max(0,Math.min(999,n))}:x));
+  const extra=useMemo(()=>Cart.addable(stock[scope],settings,list),[stock,scope,sig,JSON.stringify(list)]);
+  const broke=[over&&'over budget',store[0].over&&'over fridge limit',store[1].over&&'over shelf limit',lines.some(r=>r.overCap&&r.boxes)&&'above demand caps'].filter(Boolean);
+  const colors=useColors(plan.rows),[hot,setHot]=useState(null);
+  const top=Math.max(.01,...plan.rows.map(r=>r.profit)),budget=Math.min(num(state.budget)||0,MAX_BUDGET),used=budget?plan.total/budget*100:0,units=plan.rows.reduce((s,r)=>s+r.units,0),rate=num(state.tax)||0;
+  const copy=async()=>{const t=[custom?'Costco shopping list (custom cart)':'Costco shopping list',...plan.rows.map(r=>`${cases(r.boxes)} - ${r.name} - ${usd(r.cost)}`),`Subtotal ${usd(plan.subtotal)}`,`Tax ${usd(plan.tax)}`,`Total ${usd(plan.total)}`,...(over?[`Over budget by ${usd(-plan.remaining)}`]:[])].join('\n');
+    try{await navigator.clipboard.writeText(t);tell('Shopping list copied.')}catch{tell('Couldn’t copy. Select the list and copy it instead.')}};
+  const groups=[...plan.left.reduce((m,l)=>m.set(l.why,[...(m.get(l.why)||[]),l]),new Map())];
+  const KPI=({label,value,children,good,bad})=>html`<div className="bg-card px-4 py-3.5 sm:px-5"><div className="label">${label}</div><div className=${'font-mono text-[20px] sm:text-[24px] font-medium leading-tight mt-1'+(good?' text-good':bad?' text-bad':'')}>${value}</div><div className=${'text-[12px] mt-1 '+(bad?'text-bad font-medium':'text-soft')}>${children}</div></div>`;
+  const Qty=({n})=>html`<span className="inline-block text-[13px] whitespace-nowrap">${mono(`×${cases(n)}`)}</span>`;
+  const reason=html`<${Bottleneck} items=${stock[scope]} settings=${settings} plan=${optimal} name=${id=>split(byId(id)).title} apply=${(patch,did)=>{set(patch);tell(`${did.replace(/^Switch/,'Switched').replace(/^Remove/,'Removed').replace('and switch','and switched')}.`)}}/>`;
+  return html`<div className="grid gap-5">
+    <section aria-label="Plan summary" className="grid grid-cols-2 lg:grid-cols-4 gap-px bg-line border border-line rounded-md overflow-hidden">
+      ${KPI({label:'Total spend',value:usd(plan.total),bad:over,children:mono(`${used.toFixed(1)}% of the ${usd(budget)} budget`)})}
+      ${KPI({label:'Projected net profit',value:usd(plan.profit),good:plan.profit>0,children:'if everything sells, after tax and extra costs'})}
+      ${KPI({label:'Total cases',value:plan.boxes,children:mono(`${plan.rows.length} different ${plan.rows.length===1?'item':'items'}, ${units} units to sell`)})}
+      ${KPI({label:'Budget remaining',value:usd(plan.remaining),bad:over,children:over?'OVER BUDGET':'left after tax'})}
+    </section>
+    <${BudgetBar} plan=${plan} budget=${budget} used=${used} colors=${colors} hot=${hot} setHot=${setHot} title=${id=>split(byId(id)).title}/>
+
+    <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] lg:grid-rows-[auto_1fr] items-start">
+      <section aria-label="Trip settings" className=${CARD+' p-5 grid gap-5'}>
+        <h2 className=${H2}>Trip settings</h2>
+        <${Field} id="r-budget" label="Budget for this trip"><${Num} id="r-budget" value=${state.budget} prefix="$" onChange=${v=>set({budget:v})}/><//>
+        ${(num(state.budget)||0)>MAX_BUDGET&&html`<p className="bg-warnbg text-warn rounded p-3 text-sm">Budgets above ${usd(MAX_BUDGET)} are treated as ${usd(MAX_BUDGET)}.</p>`}
+        <div className="grid gap-3"><div><div className=${LABEL}>Demand Cap Scale</div>
+          <${Pills} label="Demand Cap Scale" value=${scale} onChange=${v=>set({capScale:v})} options=${Planner.SCALES.map(k=>[k,SCALE_NAMES[k]])}/></div>
+          <p id="scale-note" className="text-[13px] text-soft">${scale==='1'?'Each item stops at its own demand cap, the most cases you sell in a week.':scale==='none'?html`<span className="text-warn font-medium">Ignores how fast things sell.</span> The profit only happens if every unit sells, so check the quantities before you buy.`:`Up to ${scale}× each item’s demand cap. That can take about ${scale} weeks to sell.`}</p></div>
+        <div className="grid gap-3"><div><div className=${LABEL}>Sales tax rate</div>
+          <${Pills} label="Sales tax rate" value=${['0','7.8','8.55'].find(v=>Number(v)===num(state.tax))} onChange=${v=>set({tax:v})} options=${[['0','0%'],['7.8','7.8%'],['8.55','8.55%']]}/></div>
+          <div className="flex items-center gap-3"><label htmlFor="r-tax" className="text-[13px] text-soft">Or type a rate (%)</label><div className="w-24"><${Num} id="r-tax" dec=${3} value=${state.tax} onChange=${v=>{if((num(v)||0)<=30)set({tax:v})}}/></div></div>
+          <p className="text-[13px] text-soft">Use 0% only if the school buys tax-exempt.</p></div>
+        <div className="grid gap-3"><div className="grid grid-cols-2 gap-3 items-end"><${Field} id="r-drinks" label="Max Drink Cases (Fridge)"><${Num} id="r-drinks" dec=${0} value=${settings.maxDrinks} onChange=${v=>set({maxDrinks:v})}/><//><${Field} id="r-snacks" label="Max Snack Boxes (Shelf)"><${Num} id="r-snacks" dec=${0} value=${settings.maxSnacks} onChange=${v=>set({maxSnacks:v})}/><//></div>
+          <p className="text-[13px] text-soft">Leave blank for no storage limit. Gum counts as a snack box.</p></div>
+        <div className="grid gap-3"><div><div className=${LABEL}>Items to choose from</div>
+          <${Segmented} label="Items to choose from" value=${scope} onChange=${v=>set({scope:v})} options=${[['store','Current Store Only'],['all','Include Costco Candidates']]}/></div>
+          <p id="compare" aria-live="polite" className="rounded bg-tint p-4 text-sm">${more>=.005?html`Candidates could raise profit from ${mono(usd(both.store.profit))} to ${mono(usd(both.all.profit))}, <strong className="font-semibold text-good">${mono(usd(more))} more</strong>. New to buy: ${listOf(fresh.map(x=>split(byId(x.id)).title))}.`:'No Costco Candidate beats your current store items for this budget.'}</p></div>
+      </section>
+
+      <div className="grid gap-5 lg:col-start-2 lg:row-start-1 lg:row-span-2">
+        ${!lines.length?html`<div className=${CARD+' p-5 grid gap-4'}><p id="empty">Nothing to buy yet. Raise the budget, or check the reasons under “Left off the list”.</p>${reason}</div>`:html`
+        <section aria-label="Shopping list" className=${CARD}>
+          <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 border-b border-line"><h2 className=${H2}>Costco shopping list</h2><div className="flex flex-wrap gap-2"><button id="print" className=${BTN} onClick=${()=>print()}>Print Run Sheet</button><button className=${BTN} onClick=${copy}>Copy List</button></div></div>
+          ${custom&&html`<div id="custom" className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-5 py-2.5 border-b border-line bg-mute">
+            <p className="flex flex-wrap items-baseline gap-x-3 gap-y-1"><span className="label !text-ink">Custom Cart</span><span id="custom-diff" className=${'font-mono text-[13px] font-medium '+(broke.length?'text-bad':diff<-.004?'text-warn':'text-soft')}>${diff>.004&&broke.length?`+${usd(diff)} (${broke.join(', ')})`:`${diff>.004?'+':''}${usd(Math.abs(diff)<.005?0:diff)} vs. optimal${broke.length?` (${broke.join(', ')})`:''}`}</span></p>
+            <button type="button" id="reset-cart" className="min-h-[36px] lg:min-h-[30px] rounded border border-line2 bg-card px-3 text-[13px] font-medium transition-colors hover:border-ink" onClick=${()=>{set({cart:null});tell('Back to the optimal cart.')}}>Reset to Optimal</button></div>`}
+          <div id="storage" className="flex flex-wrap gap-x-6 gap-y-1 px-5 py-2 border-b border-line text-[12px]">${store.map((x,i)=>html`<span key=${i} data-over=${x.over} className=${'flex items-baseline gap-2 '+(x.over?'text-bad':'')}><span className=${'label'+(x.over?' !text-bad':'')}>${i?'Shelf':'Fridge'}</span><span className="font-mono"><span className="font-medium">${x.n}</span>${x.L!=null?` / ${x.L}`:''} ${i?(x.n===1?'snack box':'snack boxes'):(x.n===1?'drink case':'drink cases')}${x.L==null?' · no limit':x.over?` · over by ${x.n-x.L}`:''}</span></span>`)}</div>
+          ${!custom&&html`<div className="px-5 pt-4 empty:hidden [&:not(:has(#why))]:hidden">${reason}</div>`}
+          <div className="pb-4"><table id="list" className="w-full text-left">
+            <thead className=${COLHEAD}><tr><th scope="col" className="font-medium py-2 pl-5">Item</th><th scope="col" className="hidden sm:table-cell font-medium px-3">Cases</th><th scope="col" className="hidden sm:table-cell font-medium text-right px-3 whitespace-nowrap">Case cost</th><th scope="col" className="font-medium text-right px-2 sm:px-3">Cost</th><th scope="col" className="font-medium text-right pr-5">Net profit</th></tr></thead>
+            <tbody>${lines.map(r=>html`<tr key=${r.id} data-id=${r.id} data-hot=${hot===r.id} data-zero=${!r.boxes} onMouseEnter=${()=>setHot(r.id)} onMouseLeave=${()=>setHot(null)} style=${hot===r.id&&colors[r.id]?{boxShadow:`inset 4px 0 ${solid(colors[r.id])}`}:null} className=${'border-t border-line align-top sm:align-middle transition-colors '+(hot===r.id?'bg-mute':'')+(r.boxes?'':' text-soft')}>
+              <td className="py-2 pl-5 pr-2"><${ItemName} it=${byId(r.id)}/><span className="block text-[13px] text-soft">${mono(`${usd(unitCost(byId(r.id),state.tax))}/unit · ${usd(unitCost(byId(r.id),state.tax)*num(byId(r.id).units))}/case all-in`)}</span>${r.overCap&&r.boxes>0&&html`<span className="block text-[13px] text-warn">${mono(r.cap?`Above the weekly demand of ${cases(r.cap)}`:'Its demand cap is 0')}</span>`}${isNew(r.id)&&html`<span className="block mt-1"><${StatusPill} status="candidate"/></span>`}
+                <span className="sm:hidden flex flex-wrap items-center gap-x-2 gap-y-1 mt-2 text-[13px] text-soft"><${Stepper} n=${r.boxes} name=${split(byId(r.id)).title} onChange=${n=>bump(r.id,n)}/><span className="whitespace-nowrap">at ${mono(usd(r.price))}</span></span></td>
+              <td className="hidden sm:table-cell px-3"><${Stepper} n=${r.boxes} name=${split(byId(r.id)).title} onChange=${n=>bump(r.id,n)}/></td><td className="hidden sm:table-cell text-right px-3 font-mono text-sm">${usd(r.price)}</td>
+              <td className="text-right px-2 sm:px-3 py-2 font-mono text-[13px] sm:text-sm font-medium">${usd(r.cost)}</td><td className=${'text-right py-2 pr-5 font-mono text-[13px] sm:text-sm font-semibold '+(r.profit>.004?'text-good':r.profit<-.004?'text-warn':'text-soft')}>${!r.boxes?'—':(r.profit>.004?'+':'')+usd(r.profit)}</td></tr>`)}</tbody></table>
+            <dl id="totals" className="border-t border-line mx-5 pt-3 grid gap-1.5">${[['Subtotal',plan.subtotal],[`Sales tax (${rate}%)`,plan.tax],['Total at checkout',plan.total]].map(([a,b],i)=>html`<div key=${a} className=${`flex justify-between gap-4 ${i===2?'text-[15px] font-semibold border-t border-line pt-2.5 mt-1':'text-soft'}`}><dt>${mono(a)}</dt><dd className="font-mono">${usd(b)}</dd></div>`)}${over&&html`<div className="flex justify-between gap-4 text-bad font-medium"><dt>Over budget</dt><dd className="font-mono">${usd(-plan.remaining)}</dd></div>`}</dl>
+            <div className="mx-5 mt-4"><label htmlFor="add-cart" className="sr-only">Add item to cart</label>
+              <select id="add-cart" value="" disabled=${!extra.length} className=${FIELD+' text-soft'} onChange=${e=>{const id=e.target.value;if(!id)return;edit([...list,{id,boxes:1}]);tell(`Added 1 case of ${split(byId(id)).title}.`)}}>
+                <option value="">${extra.length?'+ Add item to cart':'Every passing item is already on the list'}</option>${extra.map(({it,caseCost,profit})=>html`<option key=${it.id} value=${it.id}>${`${split(it).title} — ${usd(caseCost)}/case with tax · ${profit>=0?'+':''}${usd(profit)} profit/case`}</option>`)}</select></div></div></section>
+
+        <${SweetSpot} items=${stock[scope]} settings=${settings}/>
+        <section aria-label="Profit by item" className=${CARD}><div className="px-5 py-3 border-b border-line"><h2 className=${H2}>Profit by item</h2><p className="text-[13px] text-soft">After case cost, sales tax and extra costs</p></div>
+          <ul className="p-5 grid gap-3 sm:gap-2">${plan.rows.map(r=>html`<li key=${r.id} tabIndex="0" className="group relative rounded grid gap-x-4 gap-y-1 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] items-center text-sm">
+            <span className="break-words">${split(byId(r.id)).title}</span><span className="flex items-center gap-2"><span className="block h-4 bg-good rounded-r" style=${{width:`calc((100% - 84px) * ${Math.max(0,r.profit)/top})`,minWidth:2}}></span><span className="font-mono font-medium">${usd(r.profit)}</span></span>
+            <span role="tooltip" className="pointer-events-none absolute right-0 bottom-full z-10 hidden group-hover:block group-focus:block bg-ink text-white text-[13px] rounded px-3 py-2">${cases(r.boxes)}, ${r.units} to sell. ${usd(r.profit/r.boxes)} profit per case.${r.atCap?' At the demand cap.':''}</span></li>`)}</ul></section>`}
+      </div>
+
+      ${groups.length>0&&html`<section id="left" aria-label="Left off the list" className=${CARD+' lg:col-start-1 lg:row-start-2'}><div className="px-5 py-3 border-b border-line"><h2 className=${H2}>Left off the list</h2></div>
+        <div className="p-5 grid gap-4">${groups.map(([why,list])=>html`<div key=${why}><h3 className=${`text-sm font-medium mb-1 ${why.startsWith('Fails')?'text-bad':''}`}>${why} (${list.length})</h3><ul className="text-sm text-soft sm:columns-2 lg:columns-1">${list.map(l=>html`<li key=${l.id} className="py-1">${split(byId(l.id)).title}</li>`)}</ul></div>`)}</div></section>`}
+    </div>
+    <p className="text-[13px] text-soft max-w-[75ch]">This is the highest-profit mix of whole cases that fits the budget, tax included, ${scale==='none'?'with demand caps turned off':scale==='1'?'without going over any demand cap':`with demand caps raised to ${scale}×`}${settings.maxDrinks||settings.maxSnacks?' and within your storage limits':''}.${plan.unit>1?` With this budget and these storage limits, prices were rounded up to the nearest ${plan.unit} cents to keep it fast, so a slightly better mix is possible.`:''} All-in costs include sales tax and any extra cost per unit.${custom?' You changed quantities by hand, so the list above is a custom cart.':''}</p>
+    ${ReactDOM.createPortal(html`<${RunSheet} plan=${plan} settings=${settings} scope=${scope} custom=${custom} diff=${diff} store=${store} title=${id=>split(byId(id)).title} pack=${id=>split(byId(id)).pack}/>`,document.body)}</div>`;
+}
+
+/* ---------- Tab 2: Catalog ---------- */
+function Catalog({state,open}){
+  const [show,setShow]=useState('all'),[q,setQ]=useState('');
+  const rows=useMemo(()=>state.items.map(it=>{const m=money(it,state.tax),sell=num(it.sellPrice);return {it,pass:checkItem(it).pass,m,unit:unitCost(it,state.tax),margin:m&&sell?m.profitUnit/sell*100:null}}),[state.items,state.tax]);
+  const TEST={all:()=>true,pass:r=>r.pass,fail:r=>!r.pass,store:r=>r.it.status!=='candidate',candidate:r=>r.it.status==='candidate'},words=q.toLowerCase().split(/\s+/).filter(Boolean);
+  const shown=rows.filter(r=>TEST[show](r)&&words.every(w=>r.it.name.toLowerCase().includes(w)));
+  const cell='flex items-baseline justify-between gap-3 py-1 lg:table-cell lg:px-3 lg:py-2 lg:text-right whitespace-nowrap';
+  const N=(label,v,neg,cls='')=>html`<td className=${cell}><span className="lg:hidden text-[13px] text-soft">${label}</span><span className=${'font-mono text-sm '+(neg?'text-warn font-medium':cls)}>${v}</span></td>`;
+  return html`<div className="grid gap-5">
+    <div className=${CARD+' p-4 grid gap-3'}>
+      <div className="flex flex-wrap gap-3"><input id="c-search" type="search" aria-label="Search the catalog" placeholder="Search the catalog" autoComplete="off" className=${FIELD+' flex-1 basis-56'} value=${q} onChange=${e=>setQ(e.target.value)}/>
+        <button className=${MAIN} onClick=${()=>open({item:{...NEW_ITEM,status:'store'},isNew:true})}>Add Item</button></div>
+      <${Pills} label="Filter" value=${show} onChange=${setShow} options=${[['all','All'],['pass','Passing Only'],['fail','Failing Only'],['store','In Store'],['candidate','Candidates']].map(([k,t])=>[k,t,rows.filter(TEST[k]).length])}/></div>
+    <p role="status" className="sr-only">${shown.length} items shown</p>
+    ${shown.length>0?html`<div className="lg:bg-card lg:border lg:border-line lg:rounded-md lg:overflow-hidden"><table id="catalog" className="block lg:table w-full text-left tabular-nums">
+      <thead className=${'hidden lg:table-header-group '+COLHEAD}><tr>${['Item','Rules','Status','Case cost','Unit cost','Retail price','Margin','Profit/case'].map((c,i)=>html`<th key=${c} scope="col" className=${`font-medium py-2 ${i?'px-3':'pl-5 pr-3'} ${i>2?'text-right':''}`}>${c}</th>`)}<th scope="col" className="pr-5"><span className="sr-only">Edit</span></th></tr></thead>
+      <tbody className="grid gap-2 sm:grid-cols-2 lg:table-row-group">${shown.map(({it,pass,m,unit,margin})=>html`<tr key=${it.id} className="flex flex-col lg:table-row bg-card border border-line rounded-md p-4 lg:p-0 lg:rounded-none lg:border-0 lg:border-t transition-colors lg:hover:bg-mute">
+        <td className="lg:pl-5 lg:pr-3 lg:py-2"><${ItemName} it=${it}/></td>
+        <td className="pt-2 lg:px-3 lg:py-2"><${Verdict} pass=${pass}/><span className="lg:hidden ml-2"><${StatusPill} status=${it.status}/></span></td>
+        <td className="hidden lg:table-cell lg:px-3 lg:py-2"><${StatusPill} status=${it.status}/></td>
+        ${N('Case cost',num(it.casePrice)==null?'—':usd(num(it.casePrice)),false,'lg:mt-0')}${N('Unit cost',unit==null?'—':usd(unit))}${N('Retail price',num(it.sellPrice)==null?'—':usd(num(it.sellPrice)))}
+        ${N('Margin',margin==null?'—':pct(margin),margin<0,margin>0?'text-good':'')}${N('Profit/case',m?usd(m.profitCase):'—',m&&m.profitCase<0,m&&m.profitCase>0?'font-semibold text-good':'font-semibold')}
+        <td className="mt-auto pt-3 lg:py-1.5 lg:pr-5 lg:text-right"><button className=${BTN+' w-full lg:w-auto lg:!min-h-[28px] lg:!px-2.5'} aria-label=${`Edit ${it.name||'unnamed item'}`} onClick=${()=>open({item:it})}>Edit</button></td></tr>`)}</tbody></table></div>`
+    :html`<div className=${CARD+' p-5 grid gap-3 justify-items-start'}><p>${state.items.length?'No items match.':'No items yet. Add one, or reset to the demo data.'}</p>${state.items.length>0&&html`<button className=${BTN} onClick=${()=>{setQ('');setShow('all')}}>Show all items</button>`}</div>`}
+    <p className="text-[13px] text-soft max-w-[85ch]">Unit cost is what one snack or drink really costs you: the case cost plus ${mono((num(state.tax)||0)+'%')} sales tax, split across the pack, plus any extra cost per unit. Margin and profit use the same costs. In Store retail prices are from the store’s POS. Retail prices and demand caps for Candidates are guesses. All case costs and label details are estimates from public listings, not live Costco data. Replace them with the numbers from your receipt and the package, and check every flavor in a variety pack.</p></div>`;
+}
+
+/* ---------- Slide-over for editing or adding an item ---------- */
+function Editor({item,isNew,tax,onSave,onRemove,onClose,openRules}){
+  const [d,setD]=useState(item),[ask,setAsk]=useState(false),ref=useRef(null);
+  useLayoutEffect(()=>{const el=ref.current;el.showModal();document.getElementById('e-title').focus();return()=>el.close()},[]);
+  const set=(k,v)=>{setAsk(false);setD(x=>({...x,[k]:v}))},r=checkItem(d),m=money(d,tax),unit=unitCost(d,tax),sell=num(d.sellPrice),dirty=Object.keys(d).some(k=>d[k]!==item[k]),close=()=>ref.current.close(),leave=()=>dirty?setAsk(true):close();
+  const P=(k,label,dec,prefix)=>html`<${Field} key=${k} id=${'e-'+k} label=${label}><${Num} id=${'e-'+k} value=${d[k]} dec=${dec} prefix=${prefix} onChange=${v=>set(k,v)}/><//>`;
+  return html`<dialog ref=${ref} aria-labelledby="e-title" onClose=${onClose} onCancel=${e=>{if(dirty){e.preventDefault();setAsk(true)}}} onMouseDown=${e=>{if(e.target===ref.current)leave()}}
+    className="fixed inset-y-0 right-0 left-auto m-0 p-0 w-full max-w-none sm:max-w-[560px] h-[100dvh] max-h-none bg-card text-ink border-0 sm:border-l border-line">
+    <form className="h-full flex flex-col" onSubmit=${e=>{e.preventDefault();if(!d.name.trim())return;onSave({...d,name:d.name.trim()},item);close()}}>
+      <div className="flex items-center justify-between gap-3 px-6 py-3 border-b border-line"><h2 id="e-title" tabIndex="-1" className=${H2+' outline-none'}>${isNew?'Add to catalog':'Edit item'}</h2><button type="button" aria-label="Close" className="min-h-[44px] min-w-[44px] -mr-2 grid place-items-center rounded text-soft hover:bg-mute" onClick=${leave}><${Icon} className="w-4 h-4"/></button></div>
+      <div className="flex-1 overflow-y-auto overscroll-contain px-6 py-6 grid gap-7 content-start">
+        <${Field} id="e-name" label="Item name"><input id="e-name" className=${FIELD} value=${d.name} onChange=${e=>set('name',e.target.value)} autoComplete="off" required/><//>
+        <section className="grid gap-4"><h3 className="font-semibold">Prices and demand</h3>
+          <div className="grid grid-cols-2 gap-4 items-end">${P('casePrice','Costco case price',2,'$')}${P('units','Pack count',0)}${P('sellPrice','Retail price',2,'$')}${P('extra','Extra cost per unit',4,'$')}${P('maxCases','Demand cap (cases a week)',0)}
+            <${Field} id="e-status" label="Status"><select id="e-status" className=${FIELD} value=${d.status} onChange=${e=>set('status',e.target.value)}><option value="store">In Store</option><option value="candidate">Costco Candidate</option></select><//></div>
+          <div id="e-profit" className="rounded bg-mute p-4 grid gap-3"><dl className="grid grid-cols-3 gap-3 items-end">${[['Base unit cost',unit==null?null:num(d.casePrice)/num(d.units)],['All-in unit cost',unit],['Net profit per unit',m&&m.profitUnit]].map(([a,v],i)=>html`<div key=${a}><dt className="text-[13px] leading-tight text-soft">${a}</dt><dd className=${`font-mono text-base font-medium ${i===2&&v!=null?v<0?'text-warn':v>0?'text-good':'':''}`}>${v==null?'—':usd(v)}</dd></div>`)}</dl>
+            <p className="text-[13px] text-soft">${unit==null?'Enter the case price and pack count to see the cost.':m?mono(`Margin ${sell?pct(m.profitUnit/sell*100):'—'} · ${usd(m.profitCase)} profit per case. All-in adds ${num(tax)||0}% sales tax and the extra cost.`):'Enter a retail price to see the profit.'}</p></div></section>
+        <section className="grid gap-4"><div className="flex items-center justify-between gap-3"><h3 className="font-semibold">Nutrition label</h3><${Verdict} pass=${r.pass}/></div>
+          ${!r.pass&&html`<ul id="e-reasons" className="rounded bg-badbg p-4 grid gap-1.5 text-sm">${r.reasons.map(x=>html`<li key=${x}>${x}</li>`)}</ul>`}
+          <${LabelFields} d=${d} set=${set} pre="e-" hideName/>
+          ${!isNew&&!dirty&&html`<div><button type="button" className="min-h-[44px] text-sm text-ink font-medium underline underline-offset-2" onClick=${()=>{close();openRules(item)}}>Open in Rules Checker</button></div>`}</section>
+      </div>
+      <div className="border-t border-line px-6 py-4 flex flex-wrap items-center gap-3">${ask?html`<p role="alert" className="text-sm font-medium mr-auto">Discard your changes?</p><button type="button" className=${BTN} onClick=${()=>setAsk(false)}>Keep Editing</button><button type="button" className=${BTN} onClick=${close}>Discard</button>`
+        :html`${!isNew&&html`<button type="button" className="min-h-[44px] lg:min-h-[40px] rounded px-3 -ml-3 text-sm font-medium text-soft hover:text-ink hover:bg-mute" onClick=${()=>{close();onRemove(item.id)}}>Remove</button>`}
+          <button type="button" className=${BTN+' ml-auto'} onClick=${close}>Cancel</button><button type="submit" className=${MAIN} disabled=${!d.name.trim()}>${isNew?'Add to Catalog':'Save Changes'}</button>`}</div>
+    </form></dialog>`;
+}
+
+/* ---------- Tab 3: Rules Checker ---------- */
+// Usable means calories and an English ingredient list. Full means nothing the rules need is missing.
+const usable=f=>f.lookup.per100.calories!=null&&!!f.ingredients,rank=f=>usable(f)?Lookup.missing(f).length?1:0:2;
+// The link knows things the database may not: "fl oz" means a drink, and sugar-free gum has its own rules.
+const fitDrink=(f,p)=>p.gum?{...f,category:'Sugar-Free Gum'}:p.drink&&f.category==='Snack'?{...f,category:'Drink',grams:'',oz:f.lookup.amount?String(Math.round(Lookup.ozOf(f.lookup.amount)*10)/10):''}:f;
+// A list that ran past what the bookmark can carry ends in "…". It can't be a PASS until the rest is added.
+const cutShort=d=>/…\s*$/.test(d.ingredients||''),passes=d=>checkItem(d).pass&&!cutShort(d);
+// Costco's own ingredient list wins over the database. If Costco's was cut short and looks clean so far, a full list from the database is safer.
+const fitTo=(f,p)=>{const x=fitDrink(f,p);return p.ingredients&&!(cutShort(p)&&x.ingredients&&!StoreLogic.findAdditives(p.ingredients).length)?{...x,ingredients:p.ingredients,lookup:{...x.lookup,costcoList:true}}:x};
+const PILE='rounded border bg-card transition-colors px-4 py-3 text-left flex flex-col gap-0.5 min-h-[44px] ';
+
+function LinkChecker({state,onPick,job,onStart,scan,onStep}){
+  const [text,setText]=useState(''),[query,setQuery]=useState(''),[busy,setBusy]=useState(false),[note,setNote]=useState(null),[found,setFound]=useState([]),[sel,setSel]=useState(-1),run=useRef(null),from=useRef(null),sent=useRef(null);
+  const parse=t=>CostcoLink.parse(t,[...ALL_DEMO,...state.items].map(i=>i.name)),p=useMemo(()=>sent.current?.text===text?sent.current.src:parse(text),[text]),link=p.kind==='link',code=!link&&Lookup.barcode(text.trim());
+  useEffect(()=>()=>run.current?.abort(),[]);
+  // Sent here by the bookmark: fill in what Costco gave us now, then look up the rest. Runs once.
+  useEffect(()=>{if(!job||job.done)return;job.done=true;sent.current=job;setText(job.text);setQuery(job.src.query);blank(job.src);onStep?.({stage:'parsed',link:true,name:job.title||job.src.name,units:job.src.units});search(job.src,job.src.query,false,true)},[]);
+  // Sent here by Home: the same check as pressing Check Rules with that text.
+  useEffect(()=>{if(!scan?.text||scan.done)return;scan.done=true;submit(scan.text)},[scan]);
+  const type=v=>{setText(v);setQuery(parse(v).query||'');setNote(null)};
+  // Prices, name and pack size typed while a lookup runs, or before picking another card, are kept.
+  const choose=(f,i,src,auto)=>{setSel(i);onPick(d=>{const same=d.lookup?.src===src.key&&!d.id;if(auto&&!same)return d;
+    const own=same?{units:d.units,casePrice:d.casePrice,sellPrice:d.sellPrice,...(src.kind==='link'?{name:d.name}:{})}:{units:src.units?String(src.units):'',casePrice:src.price||''};
+    return {...f,name:src.kind==='link'?src.name:f.name,...own,lookup:{...f.lookup,src:src.key,match:f.name,variety:src.variety,linkOz:CostcoLink.ounces(src,f.category==='Drink')}}})};
+  const blank=src=>onPick({...NEW_ITEM,name:src.kind==='link'?src.name:code?'':src.name,units:src.units?String(src.units):'',casePrice:src.price||'',ingredients:src.ingredients||'',category:src.gum?'Sugar-Free Gum':src.drink?'Drink':'Snack',lookup:{none:true,src:src.key,per100:{},amount:null,costcoList:!!src.ingredients}});
+  const why=p=>p.kind==='other'?'That link isn’t from Costco. Paste a costco.com or costcobusinessdelivery.com product link, or type the snack’s name.'
+    :p.kind==='page'?'That’s a Costco page, but not a single product. Open the product, copy its link, and paste it here.'
+    :p.kind==='nameless'?'That link has no product name in it. Type the snack’s name instead.':null;
+  const go=async e=>{e.preventDefault();if(!text.trim())return;
+    if(why(p))return setNote({bad:true,text:why(p)});
+    onStart();search({...p,key:Math.random()},code?text.trim():(query.trim()||p.query),code)};
+  const submit=t=>{const p=parse(t),code=p.kind!=='link'&&Lookup.barcode(t.trim());setText(t);setQuery(p.query||'');
+    if(why(p)){setNote({bad:true,text:why(p)});return onStep?.({stage:'invalid'})}
+    setNote(null);onStart();onStep?.({stage:'parsed',link:p.kind==='link',name:p.name,units:p.units,code:code?t.trim():null});
+    const src={...p,key:Math.random()};blank(src);search(src,code?t.trim():p.query,code)}; // a fresh form, so a failed lookup never shows an older item
+  // auto: the form is already filled from Costco, so only add to it.
+  const search=async(src,q,code,auto)=>{let ok=false;
+    run.current?.abort();const c=run.current=new AbortController(),timer=setTimeout(()=>c.abort(),60000),live=()=>run.current===c;
+    const get=async words=>(await Lookup.search(words,c.signal,()=>live()&&setNote({text:'Open Food Facts is busy. Trying again…'}))).map(f=>fitTo(f,src));
+    setBusy(true);setNote(auto?{quiet:true,text:'Looking up the rest of the label…'}:null);onStep?.({stage:'query'});setFound([]);setSel(-1);from.current=src;
+    try{let list=await get(q),used=null,left=[];const less=code?null:CostcoLink.shorter(q);
+      if(less&&live()&&!list.some(usable)){try{const more=await get(less);if(more.length){used=less;list=[...more,...list];left=q.split(' ').slice(less.split(' ').length)}}catch(err){if(!list.length)throw err}}
+      if(!live())return;
+      const hits=f=>left.filter(w=>f.name.toLowerCase().includes(w.toLowerCase())).length; // after a shorter search, names with the left-out words come first
+      const seen=new Set();list=list.filter(f=>{const k=f.lookup.code||f.name;return !seen.has(k)&&seen.add(k)}).sort((a,b)=>rank(a)-rank(b)||hits(b)-hits(a)).slice(0,4);setFound(list);
+      if(list.length&&usable(list[0])){ok=true;choose(list[0],0,src,auto);setNote({text:(used?`No full match for “${q}”, so this searched “${used}”, without “${left.join(' ')}”. `:'')+'The best match is filled in below. Pick another card if it’s the wrong product.'+(new Set(list.filter(f=>!rank(f)).map(passes)).size>1?' Some of these pass and some fail, so go by the label on the real package.':'')})}
+      else{if(!auto)blank(src);setNote({text:list.length?'None of these has both calories and an ingredient list. Pick the closest card, or copy the label from the package below.'
+        :code?'No product with that barcode. Check the digits, search by name, or type the label in below.':'Nothing found. Edit the search words and try again, or type the label in below.'})}}
+    catch(err){if(!live())return;if(src.kind==='link'&&!auto)blank(src);setNote({bad:true,text:err.name==='AbortError'?'Open Food Facts took too long to answer. Try again in a minute.':err.message})}
+    finally{clearTimeout(timer);if(live()){setBusy(false);onStep?.({stage:'done',ok})}}};
+  const detected=link||p.kind==='name'&&p.units&&!code,oz=detected?CostcoLink.ounces(p,p.drink):null;
+  return html`<section aria-label="Product search" className="rounded-md border border-line bg-card p-5 grid gap-4">
+    <form role="search" onSubmit=${go} className="grid gap-3"><div><label htmlFor="s-q" className=${H2+' block'}>Paste a Costco link or search a snack</label><p id="s-help" className="text-sm text-soft">This looks up the label and checks it against Arizona and USDA rules. A barcode number works too.</p></div>
+      <div className="flex flex-col sm:flex-row gap-3"><input id="s-q" enterKeyHint="search" autoComplete="off" autoCapitalize="off" spellCheck="false" aria-describedby="s-help" className=${FIELD+' flex-1 text-ellipsis'} placeholder="Paste a Costco.com product link (or type a snack name)..." value=${text} onChange=${e=>type(e.target.value)}/>
+        <button id="s-go" className=${MAIN+' shrink-0'} disabled=${!text.trim()||busy}>${busy?'Checking…':'Check Rules'}</button></div>
+      ${detected&&html`<div id="detected" className="flex flex-wrap items-center gap-x-4 gap-y-3"><span className="rounded border border-line bg-mute text-ink text-[13px] font-medium px-2.5 py-1 break-words">Detected: “${p.name}” · ${p.units?`${p.units} units/case`:'no pack count in the link'}</span>
+        ${link&&html`<span className="flex items-center gap-2 flex-1 basis-72"><label htmlFor="s-words" className="text-[13px] font-medium shrink-0">Search words</label><input id="s-words" autoComplete="off" className=${FIELD+' flex-1'} value=${query} onChange=${e=>setQuery(e.target.value)}/></span>`}</div>`}
+      ${detected&&p.unsure&&html`<p className="text-sm text-warn">The link lists more than one pack number. Check the units per case before you add it.</p>`}</form>
+    <p role="status" id="s-note" className=${note&&!note.quiet?'text-sm '+(note.bad?'text-warn font-medium':''):'sr-only'}>${note?note.text:busy?'Searching…':''}</p>
+    ${busy&&html`<div id="skeleton" aria-hidden="true" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 animate-pulse">${[0,1,2,3].map(i=>html`<div key=${i} className=${'rounded border border-line bg-card px-4 py-3 min-h-[118px] flex-col gap-2.5 '+(i>1?'hidden sm:flex':'flex')}>${['w-1/3 h-3','w-4/5 h-4','w-1/2 h-3'].map(c=>html`<span key=${c} className=${'block rounded-sm bg-[#EAEAE5] '+c}></span>`)}<span className="mt-auto flex justify-between"><span className="block rounded-sm bg-[#EAEAE5] w-2/5 h-3"></span><span className="block rounded-sm bg-[#EAEAE5] w-14 h-4"></span></span></div>`)}</div>`}
+    ${found.length>0&&html`<ul id="s-results" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">${found.map((f,i)=>{const gaps=rank(f)===0?[]:Lookup.missing(f).filter(k=>f.lookup.per100[k]==null&&(f.lookup.amount||!['grams','oz'].includes(k))),none=!rank(f),L=f.lookup;
+      return html`<li key=${L.code+i} className="grid"><button type="button" aria-pressed=${sel===i} onClick=${()=>{choose(f,i,from.current);if(innerWidth<1024)setTimeout(()=>document.getElementById('score').scrollIntoView({block:'start'}),0)}} className=${PILE+(sel===i?'border-brand ring-1 ring-brand':'border-line hover:border-edge')}>
+        <span className="text-[13px] text-soft break-words">${L.brand||'No brand listed'}</span><span className="text-sm font-medium break-words">${L.title||'Unnamed product'}</span><span className="text-[13px] text-soft">${L.size?`Serving: ${L.size}`:'No serving size listed'}</span>
+        <span className="mt-auto pt-2 flex flex-wrap items-center justify-between gap-2 text-[13px]">${none?html`<span>Full label found</span><${Verdict} pass=${passes(f)}/>`:html`<span className="text-warn">Missing ${listOf((gaps.length?gaps:Lookup.missing(f).filter(k=>['grams','oz'].includes(k))).map(k=>Lookup.LABELS[k]))}</span>`}</span></button></li>`})}</ul>`}
+    <p className="text-[13px] text-soft">Labels come from <a className="text-ink underline underline-offset-2" href="https://world.openfoodfacts.org">Open Food Facts</a>, a free database anyone can edit. Check them against the real package.</p></section>`;
+}
+
+// Every check on one line: an icon, what was measured, and the limit.
+// The rules module decides pass or fail. This only draws it: number limits as gauges, everything else as a checklist.
+const NAMES={'Calories from fat':'Fat % of calories','Calories from saturated fat':'Saturated fat % of calories'};
+const limitText=c=>c.limit==='Needed'?'Needed for this check':c.limit==='Any size'?'Any size is fine':c.label==='First ingredient'?`Must be ${/^a /i.test(c.limit)?'':'a '}${c.limit[0].toLowerCase()+c.limit.slice(1)}`:`Limit: ${c.limit[0].toLowerCase()+c.limit.slice(1)}`;
+// What a gauge needs: the value and the limit, read from the check itself. Trans fat has a limit of 0, so it stays in the checklist.
+function gauge(c){
+  const lim=c.limit.match(/^(Under )?(\d+)(%| mg| g| oz)?/);if(!lim||!Number(lim[2]))return null;
+  const max=Number(lim[2]),unit=lim[3]||'',v=parseFloat(c.value),none=!Number.isFinite(v),near=!none&&c.ok&&v>=max*.9,over=Math.round((v-max)*100)/100;
+  return {max,unit,v,none,near,tone:none?'':!c.ok?'bad':near?'near':'good',fill:none?0:c.ok?Math.min(100,v/max*100):100,
+    word:none?'Not filled in':!c.ok?over>0?`Over by ${over}${unit}`:`Must be under ${max}${unit}`:near?'Close to the limit':''};
+}
+const FILL={good:'bg-good',near:'bg-near',bad:'bg-bad','':''},WORD={good:'text-soft',near:'text-warn',bad:'text-bad','':'text-bad'};
+const Gauge=({l,g})=>html`<li className="py-2 text-sm" data-tone=${g.tone||'none'}>
+  <span className="flex flex-wrap items-baseline justify-between gap-x-4"><span className="font-medium">${l.label}</span><span className="font-mono"><span className=${'font-semibold '+(g.tone==='bad'||g.none?'text-bad':'')}>${g.none?'—':l.value}</span><span className="text-soft"> / ${/under/.test(l.limit)?'<':''}${g.max}${g.unit}</span></span></span>
+  <span className="flex items-center gap-1 mt-1.5"><span role="meter" aria-label=${l.label} aria-valuemin="0" aria-valuemax=${g.max} aria-valuenow=${g.none?0:Math.min(g.v,g.max)} aria-valuetext=${g.none?'Not filled in':`${l.value}. ${l.limit}. ${l.ok?'Pass':'Fail'}`} className=${'block flex-1 h-1.5 rounded-sm overflow-hidden bg-mute '+(g.none?'ring-1 ring-inset ring-edge':'ring-1 ring-inset ring-line')}><span className=${`block h-full rounded-sm transition-all duration-300 ${FILL[g.tone]}`} style=${{width:g.fill+'%',minWidth:g.v>0?4:0}}></span></span>
+    <span aria-hidden="true" className="w-3 shrink-0 text-bad">${g.tone==='bad'&&html`<svg data-over viewBox="0 0 12 10" className="w-3 h-2.5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1.5 1.5L5 5 1.5 8.5M6.5 1.5L10 5 6.5 8.5"/></svg>`}</span></span>
+  ${g.word&&html`<span data-word className=${'block mt-1 text-[13px] font-medium '+WORD[g.tone]}>${mono(g.word)}</span>`}</li>`;
+
+function Scorecard({d,gaps}){
+  const r=checkItem(d),hits=r.additives,cut=cutShort(d),pass=r.pass&&!cut,lines=[...(cut?[{label:'Full ingredient list',ok:false,value:'Cut short',limit:'The list was too long to send. Add the rest from Costco’s page or the package, and remove the “…”'}]:[]),{label:'Arizona HB 2164 banned additives',ok:!r.noList&&!hits.length,value:r.noList?'Not filled in':hits.length?`${hits.length} found`:'None found',
+    limit:r.noList?'Paste the ingredient list to check these':hits.length?`${hits.map(a=>a.name).join(', ')}. On the label as: ${[...new Set(hits.map(a=>a.found))].join('; ')}`:'Limit: none of the 11'},...r.checks.map(c=>({...c,label:NAMES[c.label]||c.label,limit:limitText(c),g:gauge(c)}))],failed=lines.filter(l=>!l.ok).length;
+  const rows=lines.filter(l=>!l.g).sort((a,b)=>(b.label==='First ingredient')-(a.label==='First ingredient')).sort((a,b)=>/^(Full|Arizona)/.test(b.label)-/^(Full|Arizona)/.test(a.label)),bars=lines.filter(l=>l.g);
+  return html`<section id="score" aria-label="Live compliance scorecard" className=${CARD+' scroll-mt-4 lg:min-h-0 lg:overflow-y-auto'}>
+    <div aria-live="polite" className="px-5 py-4 border-b border-line"><div className="label">Live compliance scorecard</div>
+      <div className="flex items-center gap-2.5 mt-0.5"><span aria-hidden="true" className=${'shrink-0 w-2.5 h-2.5 rounded-full '+(pass?'bg-good':'bg-bad')}></span><span id="verdict" className=${`font-mono text-[24px] font-semibold leading-tight ${pass?'text-good':'text-bad'}`}>${pass?'PASS':'FAIL'}</span></div>
+      <div className="text-sm"><span className="font-medium">${d.name||'New item'}</span>: ${failed?`${failed} of ${lines.length} checks failed`:lines.length===1?'the one check passed':`all ${lines.length} checks passed`}</div></div>
+    ${gaps.length>0&&html`<p id="score-gaps" className="px-5 py-2.5 bg-warnbg text-warn text-sm font-medium">${d.lookup.none?'Still needed':'Not in the lookup'}: ${listOf(gaps.map(k=>Lookup.LABELS[k]))}. Fill in the yellow ${gaps.length>1?'boxes':'box'} from the package. It stays a FAIL until then${lines.every(l=>l.ok||l.value==='Not filled in')&&lines.some(l=>l.ok)?', but nothing checked so far fails':''}.</p>`}
+    <div id="checks" className="px-5 py-1"><ul className="divide-y divide-line">${rows.map(l=>html`<li key=${l.label} className="py-2 flex items-start gap-2.5 text-sm">
+      <span className=${`shrink-0 mt-[3px] grid place-items-center w-4 h-4 ${l.ok?'text-good':'text-bad'}`}><${Icon} ok=${l.ok} className="w-3.5 h-3.5"/><span className="sr-only">${l.ok?'Pass':'Fail'}</span></span>
+      <span className="flex-1"><span className="flex flex-wrap justify-between gap-x-4"><span className="font-medium">${l.label}</span><span className=${`font-semibold ${/^\d/.test(l.value)&&!/found/.test(l.value)?'font-mono ':''}${l.ok?'':'text-bad'}`}>${l.value}</span></span><span className="block text-[13px] text-soft">${l.limit}</span></span></li>`)}
+      ${d.category==='Sugar-Free Gum'&&html`<li className="py-3 text-sm text-soft">Sugar-free gum has no nutrition limits.</li>`}</ul>
+      ${bars.length>0&&html`<ul id="gauges" className="border-t border-line divide-y divide-line">${bars.map(l=>html`<${Gauge} key=${l.label} l=${l} g=${l.g}/>`)}</ul>`}</div>
+    <div className="px-5 py-3 border-t border-line grid gap-2">
+      <details className="text-[13px] text-soft"><summary className="cursor-pointer py-1">See Arizona’s 11 banned additives</summary><p className="pt-1">${listOf(ADDITIVES)}.</p></details>
+      <p className="text-[13px] text-soft">This checks the label as typed in. For a variety pack, test every flavor, and get your school’s final OK before selling.</p></div></section>`;
+}
+
+// Prices and "Add", right under the scorecard.
+function AddBar({d,tax,set,onAdd}){
+  const wait=checkItem(d).pass&&cutShort(d); // clean so far, but the end of the list is missing
+  const m=money(d,tax),unit=unitCost(d,tax),P=(k,label,dec,prefix)=>html`<${Field} id=${'a-'+k} label=${label}><${Num} id=${'a-'+k} value=${d[k]} dec=${dec} prefix=${prefix} onChange=${v=>set(k,v)}/><//>`;
+  return html`<form id="add-bar" aria-label="Add to Costco Catalog" className=${CARD+' p-5 grid gap-3 shrink-0'} onSubmit=${e=>{e.preventDefault();if(m&&d.name.trim()&&!wait)onAdd()}}>
+    <h2 className=${H2}>Add to Costco Catalog</h2>
+    <input id="a-name" aria-label="Product name" placeholder="Product name" autoComplete="off" className=${FIELD} value=${d.name} onChange=${e=>set('name',e.target.value)}/>
+    <div className="grid grid-cols-2 sm:grid-cols-[1fr_1fr_1fr_auto] gap-3 items-end">${P('units','Units per case',0)}${P('casePrice','Case price',2,'$')}${P('sellPrice','Selling price',2,'$')}<button id="add" className=${MAIN} disabled=${!m||wait||!d.name.trim()}>Add</button></div>
+    <p id="a-note" className="text-[13px] text-soft">${wait?'Add the rest of the ingredient list first. ':''}${mono(unit==null?'Enter the case price and selling price to add it.':`${m?'':'Enter the selling price to add it. '}${usd(unit)}/unit all-in${m?` · ${usd(m.profitUnit)} profit per unit · ${usd(m.profitCase)} per case`:''}`)}</p></form>`;
+}
+
+const Divider=({className=''})=>html`<div className=${'items-center gap-4 label '+className}><span aria-hidden="true" className="h-px flex-1 bg-line"></span><span>or enter nutrition label manually</span><span aria-hidden="true" className="h-px flex-1 bg-line"></span></div>`;
+
+function Rules({state,setDraft,saveDraft,addDraft,open,job,onStart,scan,onStep}){
+  const d=state.draft,look=d.lookup,size=d.category==='Drink'?'oz':'grams';
+  const gaps=!look?[]:Lookup.missing(d).filter(k=>look.none||(look.amount?look.per100[k]==null||k===size:k===size||!['grams','oz'].includes(k)&&look.per100[k]==null));
+  // Numbers for a new amount. Anything the lookup didn't have keeps what was typed.
+  const scale=(amount,boxes)=>{const n=Lookup.rescale(d,amount,boxes);for(const k of ['calories','fat','satFat','transFat','sodium','sugar'])if(look.per100[k]==null)n[k]=d[k];return n};
+  const set=(k,v)=>{
+    // No serving size came with the product: once one is typed, the other numbers fill themselves in.
+    if(look&&!look.none&&!look.amount&&(k==='grams'||k==='oz'))return setDraft({...scale((num(v)||0)*(k==='oz'?29.5735:1),{[k]:v}),lookup:{...look}});
+    setDraft({...d,[k]:v})};
+  const drink=d.category==='Drink',resize=(a,box,basis)=>{const n=scale(a,box);setDraft({...n,lookup:{...n.lookup,basis,whole:null}})};
+  const usePackage=()=>{const a=look.whole.amount;resize(a,drink?{oz:String(Math.round(Lookup.ozOf(a)*10)/10)}:{grams:String(Math.round(a*10)/10)},`the whole package (${look.whole.text})`)};
+  const linkAmount=look?.linkOz&&!look.none?look.linkOz*(drink?29.5735:28.3495):null,sizeOff=linkAmount&&d.category!=='Sugar-Free Gum'&&(!look.amount||Math.abs(linkAmount/look.amount-1)>.1);
+  const useLink=()=>resize(linkAmount,drink?{oz:String(look.linkOz)}:{grams:String(Math.round(linkAmount*(linkAmount<10?10:1))/(linkAmount<10?10:1))},`${look.linkOz} oz, the size in the Costco link`);
+  const saved=d.id&&state.items.find(i=>i.id===d.id),editing=!!saved;
+  const pick=v=>{if(v==='new')return setDraft({...NEW_ITEM});const [kind,id]=v.split(':');
+    const it=(kind==='item'?state.items:EXAMPLES).find(i=>i.id===id);setDraft(kind==='item'?{...it}:{...NEW_ITEM,...it,id:null,extra:'0.05',maxCases:'1',status:'candidate'})};
+  const pass=passes(d),cut=cutShort(d);
+  return html`<div className="grid gap-5"><${LinkChecker} state=${state} onPick=${setDraft} job=${job} onStart=${onStart} scan=${scan} onStep=${onStep}/><${Divider} className="hidden lg:flex"/>
+    <div className="grid gap-5 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] items-start">
+    <div className="h-full lg:order-2"><div id="side" className="grid gap-4 lg:flex lg:flex-col lg:sticky lg:top-5 lg:max-h-[calc(100vh-120px)]"><${Scorecard} d=${d} gaps=${gaps}/>
+      ${editing?html`<div className=${CARD+' px-5 py-3 flex items-center justify-between gap-3 shrink-0'}><p className="text-sm">This item is in your catalog.</p><button type="button" className=${BTN+' shrink-0'} onClick=${()=>open({item:saved})}>Edit Prices</button></div>`
+        :html`<${AddBar} d=${d} tax=${state.tax} set=${set} onAdd=${addDraft}/>`}</div></div>
+      <${Divider} className="flex lg:hidden"/>
+      <form id="test" className=${CARD+' p-5 grid gap-5 scroll-mt-4 lg:order-1'} onSubmit=${e=>{e.preventDefault();if(editing&&d.name.trim())saveDraft()}}>
+        <div className="flex items-start justify-between gap-3"><div><h2 className=${H2}>Product label</h2><p className="text-[13px] text-soft">The numbers for one package.</p></div><a href="#score" className="lg:hidden shrink-0" aria-label=${`${pass?'PASS':'FAIL'}. Go to the scorecard`} onClick=${e=>{e.preventDefault();document.getElementById('score').scrollIntoView({block:'start'})}}><${Verdict} pass=${pass}/></a></div>
+        ${look&&!look.none&&html`<div id="filled" className="rounded bg-tint p-4 grid gap-2 text-sm">
+          ${look.match&&html`<p>Label used: <span className="font-medium">${look.match}</span></p>`}
+          ${look.basis&&look.amount?html`<p>Filled in for ${look.basis}. ${look.whole?'One package holds more than that.':sizeOff?'':'Make sure that’s one whole package.'}</p>`:html`<p>No serving size is listed. Type the ${drink?'drink size':'serving weight'} from the package and the other numbers fill in.</p>`}
+          ${sizeOff&&html`<p className="text-warn font-medium">The Costco link says ${look.linkOz} oz${drink?'':` (about ${Math.round(linkAmount)} g)`}${look.amount?', which is a different size':''}. The limits depend on size, so use the size you’ll sell.</p>`}
+          ${(look.whole||sizeOff)&&html`<div className="flex flex-wrap gap-3">${sizeOff&&html`<button type="button" className=${BTN} onClick=${useLink}>Use ${look.linkOz} oz</button>`}${look.whole&&html`<button type="button" className=${BTN} onClick=${usePackage}>Use the whole package (${look.whole.text})</button>`}</div>`}
+          ${gaps.length>0&&html`<p id="gaps" className="text-warn font-medium">${look.foreign&&gaps.includes('ingredients')?'The ingredient list isn’t in English. ':''}Open Food Facts doesn’t have the ${listOf(gaps.map(k=>Lookup.LABELS[k]))}. Fill in the yellow ${gaps.length>1?'boxes':'box'} from the package.</p>`}
+          ${look.costcoList&&html`<p>The ingredient list came from Costco’s page.</p>`}
+          ${look.variety&&html`<p>This is a variety pack and only one flavor was checked. Pick or search for each of the others too.</p>`}
+          ${drink&&d.drinkType==='other'&&html`<p className="text-soft">Plain water, milk or 100% juice? Change “What kind of drink?” below.</p>`}</div>`}
+        <${Field} id="f-load" label="Start from">
+          <select id="f-load" className=${FIELD} value=${editing?'item:'+d.id:'new'} onChange=${e=>pick(e.target.value)}>
+            <option value="new">${!editing&&d.name?`Not saved yet: ${d.name}`:'A new item'}</option>
+            <optgroup label="In your catalog">${state.items.map(i=>html`<option key=${i.id} value=${'item:'+i.id}>${i.name||'Unnamed item'}</option>`)}</optgroup>
+            <optgroup label="Look legal, but fail">${EXAMPLES.map(i=>html`<option key=${i.id} value=${'ex:'+i.id}>${i.name}</option>`)}</optgroup>
+          </select><//>
+        <${LabelFields} d=${d} set=${set} pre="f-" warn=${cut?[...gaps,'ingredients']:gaps}/>
+        <div className="flex flex-wrap gap-3">
+          ${editing&&html`<button type="submit" className=${MAIN} disabled=${!d.name.trim()}>Save Changes</button>`}
+          <button type="button" className=${BTN} onClick=${()=>setDraft({...NEW_ITEM})}>Clear Form</button></div>
+      </form></div></div>`;
+}
+
+/* ---------- Home ---------- */
+const EXAMPLES_TO_TRY=['PopCorners 30ct',"Flamin' Hot Cheetos",'Monster Energy Zero'];
+function Home({state,onScan,go}){
+  const [text,setText]=useState('');
+  const settings=SETTINGS(state),items=useMemo(()=>state.scope==='all'?state.items:state.items.filter(i=>i.status!=='candidate'),[state.items,state.scope]);
+  const plan=useMemo(()=>Planner.plan(items,settings),[items,JSON.stringify(settings)]); // the same plan the Restock Builder opens with
+  const passing=useMemo(()=>state.items.filter(i=>checkItem(i).pass).length,[state.items]),blocked=state.items.length-passing;
+  const budget=Math.min(num(state.budget)||0,MAX_BUDGET),scan=t=>{if(t.trim())onScan(t.trim())};
+  const CARDBTN='group text-left bg-card border border-line rounded-md p-5 grid gap-1.5 content-start transition-colors hover:border-edge';
+  const Arrow=()=>html`<span aria-hidden="true" className="text-soft transition-transform group-hover:translate-x-0.5 group-hover:text-ink">→</span>`;
+  return html`<div id="home" className="max-w-2xl mx-auto pt-6 sm:pt-16 pb-6 grid gap-8 sm:gap-10">
+    <div className="grid gap-3"><p className="font-mono text-[11px] font-medium uppercase tracking-wider text-soft">AZ HB 2164 · USDA SMART SNACKS · COSTCO</p>
+      <h1 className="text-[28px] sm:text-[34px] font-semibold tracking-tight leading-[1.15]">Check a Costco item or build a restock run.</h1></div>
+    <div className="grid gap-3">
+      <form role="search" aria-label="Scan a Costco item" onSubmit=${e=>{e.preventDefault();scan(text)}} className="flex items-stretch bg-card border border-edge rounded transition-colors focus-within:border-ink focus-within:ring-1 focus-within:ring-ink">
+        <label htmlFor="h-q" className="sr-only">Costco.com link or snack name</label>
+        <input id="h-q" autoComplete="off" autoCapitalize="off" spellCheck="false" enterKeyHint="go" value=${text} onChange=${e=>setText(e.target.value)}
+          className="flex-1 min-h-[52px] pl-4 pr-2 bg-transparent text-base text-ellipsis placeholder:text-soft focus-visible:outline-none" placeholder="Paste a Costco.com link or type a snack name..."/>
+        <button id="h-go" disabled=${!text.trim()} className="m-1.5 px-4 rounded-sm bg-brand text-white text-sm font-medium whitespace-nowrap transition-colors hover:bg-brandhi disabled:opacity-40 disabled:hover:bg-brand">Scan →</button></form>
+      <div className="flex flex-wrap items-center gap-2"><span className="label mr-1">Try</span>${EXAMPLES_TO_TRY.map(t=>html`<button key=${t} type="button" onClick=${()=>{setText(t);scan(t)}}
+        className="min-h-[36px] lg:min-h-[30px] rounded border border-line2 bg-card px-2.5 font-mono text-[12px] text-soft transition-colors hover:text-ink hover:border-edge">${t}</button>`)}</div></div>
+    <div aria-hidden="true" className="h-px bg-line"></div>
+    <div className="grid gap-3 sm:grid-cols-2">
+      <button type="button" id="home-restock" className=${CARDBTN} onClick=${()=>go('restock')}>
+        <span className="flex items-center justify-between gap-3"><span className="text-[15px] font-semibold">Restock Builder</span><${Arrow}/></span>
+        <span className="font-mono text-[22px] font-medium leading-tight"><span className=${plan.profit>0?'text-good':''}>${usd(plan.profit)}</span> <span className="text-[13px] font-normal text-soft">est. profit</span></span>
+        <span className="text-[13px] text-soft">${mono(`Best mix for ${usd(budget)}: ${cases(plan.boxes)}, ${plan.rows.length} ${plan.rows.length===1?'item':'items'}`)}</span></button>
+      <button type="button" id="home-catalog" className=${CARDBTN} onClick=${()=>go('catalog')}>
+        <span className="flex items-center justify-between gap-3"><span className="text-[15px] font-semibold">Costco Catalog</span><${Arrow}/></span>
+        <span className="font-mono text-[22px] font-medium leading-tight">${passing} <span className="text-[13px] font-normal text-soft">passing</span> <span className="text-soft font-normal">·</span> <span className=${blocked?'text-bad':''}>${blocked}</span> <span className="text-[13px] font-normal text-soft">blocked</span></span>
+        <span className="text-[13px] text-soft">${mono(`${state.items.length} items, ${state.items.filter(i=>i.status==='candidate').length} of them Costco Candidates`)}</span></button>
+    </div></div>`;
+}
+
+/* ---------- Compliance scan ---------- */
+// The Rules Checker runs the real lookup out of sight; this card shows its progress, then hands over.
+function ScanCard({scan,d,onDone,onCancel,onSkip}){
+  const [phase,setPhase]=useState(2),f=scan.fetched,P=scan.parsed,ok=!!f?.ok;
+  useEffect(()=>{if(!f)return;const now=performance.now(),at=x=>Math.max(0,x-now),s3=Math.max(f.at+180,scan.t0+500),s4=Math.max(s3+200,scan.t0+900);
+    setPhase(3);const t=[setTimeout(()=>setPhase(4),at(s3)),setTimeout(()=>setPhase(5),at(s4)),setTimeout(onDone,at(s4)+350)];return()=>t.forEach(clearTimeout)},[f]);
+  const r=checkItem(d),failed=r.checks.filter(c=>!c.ok).length,pass=passes(d);
+  const steps=[
+    {n:'01',label:P&&!P.link?'PARSING SEARCH TERMS':'PARSING COSTCO URL',st:P?'done':'active',detail:P&&(P.code?`Barcode ${P.code}`:`“${P.name}” · ${P.units?`${P.units} units/case`:'no pack count'}`)},
+    {n:'02',label:'QUERYING NUTRITION DATABASE',st:!P?'wait':!f?'active':ok?'done':'miss',detail:!P?'':!f?'Open Food Facts':ok?`Matched ${d.lookup?.match||d.name}`:'No full label found'},
+    {n:'03',label:'SCREENING AZ HB 2164 (11 BANNED ADDITIVES)',st:phase<3?'wait':!ok?'skip':phase===3?'active':r.noList||r.additives.length?'flag':'done',detail:phase<4||!ok?'':r.noList?'No ingredient list':r.additives.length?`Found: ${r.additives.map(a=>a.name).join(', ')}`:'None found'},
+    {n:'04',label:'VERIFYING USDA SMART SNACKS LIMITS',st:phase<4?'wait':!ok?'skip':phase===4?'active':failed||cutShort(d)?'flag':'done',detail:phase<5||!ok?'':d.category==='Sugar-Free Gum'?'No limits for sugar-free gum':`${r.checks.length-failed} of ${r.checks.length} checks met`}];
+  const TAG={done:['OK','text-good'],flag:['FLAG','text-bad'],miss:['NONE','text-warn'],skip:['SKIP','text-soft'],wait:['',''],active:['','']};
+  const verdict=phase<5?null:!ok?['NEEDS LABEL','text-warn','bg-warn']:pass?['PASS','text-good','bg-good']:['FAIL','text-bad','bg-bad'];
+  return html`<section id="scan" aria-label="Compliance scan" aria-busy=${!verdict} className="max-w-lg mx-auto mt-6 sm:mt-16 bg-card border border-line rounded-md overflow-hidden">
+    <div aria-hidden="true" className="relative h-[2px] bg-line overflow-hidden">${verdict?html`<span className=${'absolute inset-0 '+verdict[2]}></span>`:html`<span className="scanline absolute inset-y-0 w-1/4 bg-ink"></span>`}</div>
+    <div className="px-5 pt-4 pb-3 border-b border-line"><div className="label">Compliance scan</div><p className="text-[15px] font-semibold leading-snug mt-0.5">${verdict?'Scan complete':'Scanning…'}</p>
+      ${scan.text&&html`<p className="text-[13px] text-soft truncate">${scan.text}</p>`}</div>
+    <ol className="px-5 divide-y divide-line">${steps.map(s=>html`<li key=${s.n} data-step=${s.n} data-state=${s.st} className=${'py-2.5 flex items-start gap-3 font-mono text-[12px] transition-opacity duration-200 '+(s.st==='wait'?'opacity-40':'')}>
+      <span className="text-soft shrink-0">${s.n}</span><span className="flex-1"><span className="block font-medium tracking-wide">${s.label}</span>${s.detail&&html`<span className=${'block font-sans text-[13px] break-words '+(s.st==='flag'?'text-bad':s.st==='miss'?'text-warn':'text-soft')}>${s.detail}</span>`}</span>
+      <span className=${'shrink-0 w-10 text-right font-medium '+TAG[s.st][1]}>${s.st==='active'?html`<span aria-label="Working" className="inline-block w-1.5 h-1.5 rounded-full bg-ink animate-pulse"></span>`:TAG[s.st][0]}</span></li>`)}</ol>
+    <div className="px-5 py-3 border-t border-line flex items-center justify-between gap-3 min-h-[56px]">
+      <span role="status" id="scan-verdict" className=${'font-mono text-[20px] font-semibold '+(verdict?verdict[1]:'')}>${verdict?`● ${verdict[0]}`:html`<span className="sr-only">Scanning</span>`}</span>
+      ${!verdict&&html`<span className="flex items-center gap-1"><button type="button" className="min-h-[36px] px-2 text-[13px] text-soft hover:text-ink" onClick=${onCancel}>Cancel</button>
+        <button type="button" id="scan-skip" title="Open the Rules Checker now. The lookup keeps going there." className="min-h-[36px] px-2 text-[13px] font-medium text-ink hover:underline underline-offset-2" onClick=${onSkip}>Skip</button></span>`}</div></section>`;
+}
+
+/* ---------- App ---------- */
+const TABS=[['restock','Restock Builder'],['catalog','Costco Catalog'],['rules','Rules Checker']];
+function App({start:{was,...start},sent}){
+  const [job,setJob]=useState(sent?.failed?null:sent),[help,setHelp]=useState(false);
+  const [state,setState]=useState(start),[toast,setToast]=useState(sent?.failed?{text:'Couldn’t read a product from that Costco page. Paste its link instead.'}:was?{text:'Added 15 Costco Candidates to your catalog.',undo:was}:null),[edit,setEdit]=useState(null);
+  const fromHash=()=>TABS.some(t=>t[0]===location.hash.slice(1))?location.hash.slice(1):'home';
+  const [tab,setTab]=useState(fromHash);
+  useEffect(()=>{try{localStorage.setItem(KEY,JSON.stringify(state))}catch{}window.claude?.hot?.snapshot?.(()=>({state}))},[state]);
+  useEffect(()=>{const f=()=>setTab(fromHash());addEventListener('hashchange',f);return()=>removeEventListener('hashchange',f)},[]);
+  const [hold,setHold]=useState(false),[fading,setFading]=useState(false);
+  useEffect(()=>{setFading(false);if(!toast||hold)return;const ms=toast.undo?8000:2500,a=setTimeout(()=>setFading(true),ms),b=setTimeout(()=>setToast(null),ms+300);return()=>{clearTimeout(a);clearTimeout(b)}},[toast,hold]);
+  const go=t=>{setTab(t);try{history.replaceState(null,'','#'+t)}catch{}};
+  const [scan,setScan]=useState(()=>sent&&!sent.failed?{key:Math.random(),t0:performance.now()}:null),scanOn=useRef(false);scanOn.current=!!scan;
+  const view=scan?'scan':tab,isTab=TABS.some(x=>x[0]===view),panel=useRef(null),first=useRef(true);
+  const startScan=text=>setScan({key:Math.random(),text,t0:performance.now()}),finishScan=()=>{setScan(null);go('rules');scrollTo(0,0)},home=()=>{setScan(null);go('home')};
+  const step=e=>{if(!scanOn.current)return;if(e.stage==='invalid'){setScan(null);go('rules');return}
+    if(e.stage==='parsed'||e.stage==='done')setScan(x=>x&&{...x,...(e.stage==='parsed'?{parsed:e}:{fetched:{at:performance.now(),ok:e.ok}})})};
+  // Each view change fades in and rises 8px.
+  useLayoutEffect(()=>{if(first.current){first.current=false;return}if(matchMedia('(prefers-reduced-motion: reduce)').matches)return;panel.current?.animate([{opacity:0,transform:'translateY(8px)'},{opacity:1,transform:'none'}],{duration:220,easing:'cubic-bezier(.2,0,0,1)'})},[view]);
+  // The bookmark opens a new tab each time. Pick up catalog changes made in another tab, so an older tab can't save over them.
+  useEffect(()=>{const f=e=>{if(e.key!==KEY||!e.newValue)return;try{const next=JSON.parse(e.newValue),core=({draft,...x})=>JSON.stringify(x);if(next.demo===DEMO_VERSION&&Array.isArray(next.items))setState(s=>core(s)===core(next)?s:{...next,draft:s.draft})}catch{}};addEventListener('storage',f);return()=>removeEventListener('storage',f)},[]);
+  const set=p=>setState(s=>({...s,...p}));
+  const tell=(text,undo)=>setToast({text,undo});
+  const newId=()=>'i'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+  const saveDraft=()=>{ // keep the catalog's prices; only label details are edited on the Rules tab
+    const d={...state.draft,name:state.draft.name.trim()},{casePrice,units,extra,sellPrice,maxCases}=state.items.find(i=>i.id===d.id),next={...d,casePrice,units,extra,sellPrice,maxCases};
+    set({items:state.items.map(i=>i.id===d.id?next:i),draft:next});tell('Changes saved.')};
+  const saveEdit=(d,old)=>{
+    if(!edit.isNew){const p=Object.fromEntries(Object.entries(d).filter(([k,v])=>v!==old[k]));
+      setState(s=>({...s,items:s.items.map(i=>i.id===d.id?{...i,...p}:i),draft:s.draft.id===d.id?{...s.draft,...p}:s.draft}));return tell('Changes saved.')}
+    const {lookup,...label}=d,it={...label,id:newId(),maxCases:d.maxCases||'1',extra:d.extra||'0'},pass=checkItem(it).pass,priced=money(it,state.tax),items=[...state.items,it];
+    const text=!pass?`Added ${it.name}, but it fails the rules, so it won’t be bought.`:!priced?`Added ${it.name}. It needs a case price, pack count and retail price before it can be bought.`:`Added ${it.name}. It’s now in the Restock Builder.`;
+    set({items});tell(text)};
+  // One-click add from the Rules tab. A passing candidate also switches candidates on, so it competes for the budget right away.
+  const addDraft=()=>{
+    const {lookup,...label}=state.draft,it={...label,id:newId(),name:label.name.trim(),maxCases:label.maxCases||'1',extra:label.extra||'0'},pass=checkItem(it).pass,items=[...state.items,it],scope=pass&&it.status==='candidate'?'all':state.scope;
+    const row=pass&&Planner.plan(items,SETTINGS(state)).rows.find(r=>r.id===it.id);
+    set({items,draft:it,scope});tell(!pass?`Added ${it.name} to the catalog. It fails the rules, so it won’t be bought.`:row?`Added ${it.name}. The Restock Builder now buys ${cases(row.boxes)}.`:`Added ${it.name}. It passes, but other items earn more for the money, so it isn’t on the shopping list right now.`)};
+  const checkLink=()=>{go('rules');setTimeout(()=>{const el=document.getElementById('s-q');el.scrollIntoView({block:'center'});el.focus()},0)};
+  const remove=id=>{const old=state;set({items:state.items.filter(i=>i.id!==id)});tell(`Removed ${state.items.find(i=>i.id===id).name||'the item'}.`,old)};
+  const [undoReset,setUndoReset]=useState(null),canUndo=undoReset&&undoReset.items===state.items;
+  const reset=()=>{const fresh=demoState();setUndoReset({was:state,items:fresh.items});setState(fresh);tell('Demo data is back. Use “Undo Reset” at the top to reverse it.')};
+  const onKey=e=>{const i=TABS.findIndex(t=>t[0]===tab),n=e.key==='ArrowRight'?i+1:e.key==='ArrowLeft'?i-1:null;if(n===null)return;const t=TABS[(n+TABS.length)%TABS.length][0];go(t);document.getElementById('tab-'+t).focus()};
+  const title=t=>t==='restock'?`$${(num(state.budget)||0).toLocaleString('en-US')} Restock Builder`:TABS.find(x=>x[0]===t)[1];
+  return html`<${React.Fragment}>
+    <header className="bg-card border-b border-line"><div className="max-w-6xl mx-auto px-4 sm:px-6 flex flex-wrap md:flex-nowrap items-center gap-x-6">
+      <button type="button" id="home-link" aria-current=${view==='home'?'page':undefined} onClick=${home} className="h-14 flex items-center mr-auto md:mr-0 text-[15px] font-semibold tracking-tight whitespace-nowrap transition-colors hover:text-soft">Store Optimizer</button>
+      <div role="tablist" aria-label="Sections" onKeyDown=${onKey} className="order-last md:order-none w-full md:w-auto md:flex-1 flex md:justify-center gap-2 sm:gap-6 -mb-px">${TABS.map(([t,name])=>html`<button key=${t} id=${'tab-'+t} role="tab" aria-selected=${view===t} aria-controls="panel" tabIndex=${(isTab?view===t:t==='restock')?0:-1} onClick=${()=>go(t)}
+        className=${`flex-1 md:flex-none h-11 md:h-14 px-1 border-b-2 text-[13px] font-medium whitespace-nowrap transition-colors ${view===t?'border-ink text-ink':'border-transparent text-soft hover:text-ink'}`}>${name}</button>`)}</div>
+      <button className="hidden sm:inline-flex items-center min-h-[32px] rounded border border-line2 bg-card px-3 text-[13px] font-medium transition-colors hover:bg-mute" onClick=${()=>setHelp(true)}>Costco Clipper</button></div></header>
+    <main ref=${panel} id="panel" role=${isTab?'tabpanel':undefined} aria-labelledby=${isTab?'tab-'+view:undefined} className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 sm:pt-6 pb-24">
+      ${isTab&&html`<div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 mb-5"><h1 className="text-[18px] font-semibold tracking-tight leading-tight">${mono(title(tab))}</h1>
+        <div className="flex flex-wrap items-center gap-2"><button className=${BTN+' !border-transparent !bg-transparent hover:!bg-mute !text-soft !px-2.5'} onClick=${canUndo?()=>{setState(undoReset.was);setUndoReset(null);tell('Your data is back.')}:reset}>${canUndo?'Undo Reset':'Reset to Demo Data'}</button>
+          <button className=${MAIN} onClick=${checkLink}>Check a Costco Link</button></div></div>`}
+      ${view==='rules'&&job&&html`<div id="imported" role="status" className="mb-5 rounded-md border border-line bg-card pl-5 pr-2 py-1 flex items-center gap-3"><p className="flex-1 py-2 text-sm"><span className="font-semibold break-words">Imported from Costco: ${job.title}${job.src.price?` (${usd(Number(job.src.price))})`:''}</span><span className="block text-[13px] text-soft">${job.sku?`Item ${job.sku}. `:''}${job.src.price?'Online prices are often higher than in the warehouse, so check before you shop.':'No price was showing on the page, so type it in below.'}</span></p><button type="button" aria-label="Dismiss" className="min-h-[44px] min-w-[44px] grid place-items-center rounded" onClick=${()=>setJob(null)}><${Icon}/></button></div>`}
+      ${view==='home'&&html`<${Home} state=${state} onScan=${startScan} go=${go}/>`}
+      ${view==='scan'&&html`<${ScanCard} key=${scan.key} scan=${scan} d=${state.draft} onDone=${finishScan} onCancel=${home} onSkip=${finishScan}/>`}
+      ${view==='restock'&&html`<${Restock} state=${state} set=${set} tell=${tell}/>`}
+      ${view==='catalog'&&html`<${Catalog} state=${state} open=${setEdit}/>`}
+      ${(view==='rules'||scan)&&html`<div hidden=${view!=='rules'}><${Rules} scan=${scan} onStep=${step} state=${state} job=${job} onStart=${()=>setJob(null)} setDraft=${d=>setState(s=>({...s,draft:typeof d==='function'?d(s.draft):d}))} saveDraft=${saveDraft} addDraft=${addDraft} open=${setEdit}/></div>`}
+    </main>
+    ${help&&html`<${BookmarkHelp} onClose=${()=>setHelp(false)}/>`}
+    ${edit&&html`<${Editor} ...${edit} tax=${state.tax} onSave=${saveEdit} onRemove=${remove} onClose=${()=>setEdit(null)} openRules=${it=>{set({draft:{...it}});go('rules');scrollTo(0,0)}}/>`}
+    <div role="status" className="fixed bottom-4 sm:bottom-6 inset-x-4 sm:left-auto sm:right-6 flex justify-end pointer-events-none z-20">${toast&&html`<div id="toast" onMouseEnter=${()=>setHold(true)} onMouseLeave=${()=>setHold(false)} onFocus=${()=>setHold(true)} onBlur=${()=>setHold(false)} className=${`pointer-events-auto w-full sm:w-auto sm:max-w-md bg-ink text-white text-sm rounded pl-4 pr-2 py-1.5 min-h-[44px] flex items-center gap-3 transition-opacity duration-300 ${fading?'opacity-0':'opacity-100'}`}><span className="flex-1">${toast.text}</span>
+      ${toast.undo&&html`<button className="underline font-semibold min-h-[44px] px-2 focus-visible:outline-white" onClick=${()=>{setState(toast.undo);setToast(null);setHold(false)}}>Undo</button>`}<button aria-label="Dismiss" className="min-h-[44px] min-w-[36px] grid place-items-center focus-visible:outline-white" onClick=${()=>{setToast(null);setHold(false)}}><${Icon}/></button></div>`}</div>
+  <//>`;
+}
+const sent=Bookmarklet.take(ALL_DEMO.map(i=>i.name));
+if(sent?.src)sent.src.key=Math.random();
+/* ---------- Costco bookmarklet window ---------- */
+function BookmarkHelp({onClose}){
+  const ref=useRef(null),link=useRef(null),[note,setNote]=useState('');
+  useLayoutEffect(()=>{const el=ref.current;link.current.setAttribute('href',Bookmarklet.code);el.showModal();return()=>el.close()},[]);
+  const copy=async()=>{try{await navigator.clipboard.writeText(Bookmarklet.code);setNote('Copied. Right-click your bookmarks bar, choose “Add page…”, and paste it in the URL box.')}catch{setNote('Couldn’t copy. Drag the dark button instead.')}};
+  const step=(n,x)=>html`<li key=${n} className="flex gap-3"><span aria-hidden="true" className="shrink-0 grid place-items-center w-5 h-5 mt-px rounded border border-line2 text-ink text-[12px] font-mono font-medium">${n}</span><span>${x}</span></li>`;
+  const key='font-sans text-[13px] font-medium rounded-md border border-line bg-mute px-1.5 py-0.5';
+  return html`<dialog ref=${ref} id="bm" aria-labelledby="bm-title" onClose=${onClose} onMouseDown=${e=>{if(e.target===ref.current)ref.current.close()}} className="m-auto p-0 w-[calc(100%-32px)] max-w-[480px] max-h-[calc(100dvh-32px)] overflow-y-auto bg-card text-ink border border-line rounded-md">
+    <div className="p-5 grid gap-5">
+      <div className="flex items-start justify-between gap-3"><div><h2 id="bm-title" className=${H2}>Costco Clipper</h2><p className="text-sm text-soft">One click on a Costco page sends its name, price, pack count and ingredients here.</p></div><button type="button" aria-label="Close" className="min-h-[44px] min-w-[44px] -mt-2 -mr-2 grid place-items-center rounded text-soft hover:bg-mute" onClick=${()=>ref.current.close()}><${Icon} className="w-4 h-4"/></button></div>
+      <div className="rounded border border-dashed border-edge bg-mute p-5 text-center"><a ref=${link} id="bm-link" draggable="true" className="inline-flex items-center min-h-[44px] rounded px-5 text-sm font-semibold bg-brand text-white transition-colors hover:bg-brandhi cursor-grab active:cursor-grabbing select-none" onClick=${e=>{e.preventDefault();setNote('Drag this button up to your bookmarks bar. Clicking it here does nothing.')}}>Check on Store Optimizer</a></div>
+      <ol className="grid gap-3 text-sm">
+        ${step(1,html`Show your Chrome bookmarks bar: press <kbd className=${key}>Cmd+Shift+B</kbd> on a Mac.`)}
+        ${step(2,'Drag the button above onto your bookmarks bar.')}
+        ${step(3,'Open any Costco.com product page and click the bookmark.')}</ol>
+      ${Bookmarklet.local&&html`<p id="bm-local" className="rounded bg-warnbg text-warn text-sm p-3">You’re using the copy saved on this computer, which Costco can’t send to. The bookmark will open <span className="break-all font-medium">${Bookmarklet.base}</span> instead. That site keeps its own catalog, separate from this one.</p>`}
+      <div className="border-t border-line pt-4 grid gap-2"><p className="text-sm text-soft">Dragging doesn’t work?</p><div><button type="button" className=${BTN} onClick=${copy}>Copy Bookmarklet Code</button></div><p role="status" id="bm-note" className="text-sm">${note}</p></div>
+    </div></dialog>`;
+}
+
+const boot=d=>ReactDOM.createRoot(document.getElementById('root')).render(html`<${App} start=${d?.state?.demo===DEMO_VERSION?d.state:load()} sent=${sent}/>`);
+const hot=window.claude?.hot;
+hot?.ready?hot.ready(boot):boot(hot?.data);
+}
+</script>
+</body>
+</html>
